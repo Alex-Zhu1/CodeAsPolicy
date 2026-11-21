@@ -810,7 +810,7 @@ def test_delta_grasp_tabletop_pickup_seats_closes_and_lifts_gently(tmp_path):
         lift_dxyz=(0.0, 0.0, 0.025),
         preview=True,
     )
-    assert plan.accepted is True and plan.planned_steps >= 22  # 3 mm align/approach/lift + close
+    assert plan.accepted is True and 12 <= plan.planned_steps <= 18  # phased align/approach/lift + close
     res = robo.delta_grasp(
         part_surface_pt,
         arm="right",
@@ -824,7 +824,7 @@ def test_delta_grasp_tabletop_pickup_seats_closes_and_lifts_gently(tmp_path):
     assert res.transverse_error_after_m <= 0.0025
     assert res.closed is True and res.closed_opening == pytest.approx(0.025, abs=0.002)
     assert res.holding is True and res.width_m is not None and res.width_m > 0.004
-    assert res.lift_status == "completed" and res.lift_steps_used >= 8  # 25 mm at 3 mm gentle steps!
+    assert res.lift_status == "completed" and 6 <= res.lift_steps_used <= 8  # 15 mm 3 mm breakaway + 10 mm coarse
     assert res.opening_after_lift == pytest.approx(0.025, abs=0.002)
     assert res.retained_closure is True
     assert res.final_xyz[0] == pytest.approx(0.256, abs=0.003)
@@ -834,7 +834,7 @@ def test_delta_grasp_tabletop_pickup_seats_closes_and_lifts_gently(tmp_path):
     assert robo._ledger.records[-1].receipt["status"] == "completed"
 
     # Also verify contact_table=True on a thicker part (opening=0.25 > 0.045) reports lift_step_m=0.003
-    # matching the 3 mm lift executed by nudge(..., allow_table_contact=True).
+    # (6 mm table breakaway at 3 mm + coarse 8 mm climb) and uses strictly fewer lift steps than thin.
     env_thick = _place(FlexibleGripEnvironment(initial_opening=1.0, close_stop=0.25, floor=0.778), z=0.805)
     host_thick = NativeToolkit(env_thick, None, tmp_path / "thick_table")
     raw = rvd.delta_grasp(
@@ -848,12 +848,14 @@ def test_delta_grasp_tabletop_pickup_seats_closes_and_lifts_gently(tmp_path):
     )
     assert raw["status"] == "completed" and raw["reached"] is True
     assert raw["lift_step_m"] == pytest.approx(rvd.FINE_STEP_M)
-    assert raw["lift_steps_used"] >= 8
+    assert raw["arms"]["right"]["lift_step_m"] == pytest.approx(rvd.FINE_STEP_M)
+    assert 4 <= raw["lift_steps_used"] <= 6
+    assert raw["lift_steps_used"] < res.lift_steps_used
 
 
 def test_delta_grasp_thin_sub3mm_part_still_lifts_and_slip_sets_retained_false(tmp_path):
     # Ultra-thin part (< 3.5 mm) settles at closed_opening=0.004 (<= HOLD_MIN_OPENING=0.01):
-    # delta_grasp MUST still execute lift_dxyz in 3 mm steps and report retained_closure=True.
+    # delta_grasp MUST still execute lift_dxyz with 15 mm 3 mm breakaway + coarse remainder and retained_closure=True.
     env_thin = _place(
         FlexibleGripEnvironment(initial_opening=1.0, close_stop=0.004, floor=0.778), z=0.800
     )
@@ -868,7 +870,7 @@ def test_delta_grasp_thin_sub3mm_part_still_lifts_and_slip_sets_retained_false(t
     )
     assert res_thin.status == "completed" and res_thin.reached is True
     assert res_thin.closed_opening == pytest.approx(0.004, abs=0.001)
-    assert res_thin.lift_status == "completed" and res_thin.lift_steps_used >= 7  # 3 mm steps
+    assert res_thin.lift_status == "completed" and 5 <= res_thin.lift_steps_used <= 7  # 15 mm at 3 mm + 6 mm coarse
     assert res_thin.opening_after_lift == pytest.approx(0.004, abs=0.001)
     assert res_thin.retained_closure is True
 
@@ -1691,7 +1693,9 @@ def test_delta_grasp_bimanual_uneven_tabletop_preview_and_collision(tmp_path, mo
     assert res["retained_closure"] is True and res["holding"] is True
     assert res["preopen_steps_used"] > 0 and res["align_steps_used"] > 0
     assert res["approach_steps_used"] > 0 and res["close_steps_used"] > 0
-    assert res["lift_steps_used"] >= 8
+    assert 6 <= res["lift_steps_used"] <= 8
+    assert res["arms"]["left"]["lift_step_m"] == pytest.approx(rvd.FINE_STEP_M)
+    assert res["arms"]["right"]["lift_step_m"] == pytest.approx(rvd.FINE_STEP_M)
     assert res["steps_used"] == len(env.actions)
     assert res["arms"]["left"]["table_contact_stalled"] is True
     assert res["arms"]["right"]["table_contact_stalled"] is True
@@ -1898,6 +1902,382 @@ def test_bimanual_e2e_robot_surface_to_native_host(tmp_path):
 
     res_home = robo.home("both")
     assert res_home.reached
+
+
+# -- phased delta_grasp stepping & bimanual independent_stall partial convergence --
+
+
+def test_delta_grasp_phased_thick_part_60mm_lift_cuts_steps_accurately(tmp_path):
+    # Thick part (close_stop=0.25) with contact_table=True and full 60 mm lift:
+    # Old 3 mm-everywhere cost: ~3 align + 11 approach + 4 close + 20 lift = ~38 steps.
+    # Phased cost: 5 mm align (2) + 8->3 mm approach (~7) + close (~4) + 6 mm@3mm + 54 mm@8mm lift (~9) = ~22 steps.
+    env = _place(FlexibleGripEnvironment(initial_opening=1.0, close_stop=0.25, floor=0.778), z=0.805)
+    host = NativeToolkit(env, None, tmp_path / "thick60")
+    robo = RobodojoOfficialColourRobot(NativeBackend(host))
+    part_surface_pt = [0.256, -0.146, 0.770]
+
+    plan = robo.delta_grasp(
+        part_surface_pt,
+        arm="right",
+        contact_table=True,
+        overdrive_m=0.005,
+        lift_dxyz=(0.0, 0.0, 0.060),
+        preview=True,
+    )
+    assert plan.accepted is True and plan.steps_used == 0 and not env.actions
+    assert 16 <= plan.planned_steps <= 22
+
+    res = robo.delta_grasp(
+        part_surface_pt,
+        arm="right",
+        contact_table=True,
+        overdrive_m=0.005,
+        lift_dxyz=(0.0, 0.0, 0.060),
+    )
+    assert res.status == "completed" and res.reached is True and res.aligned is True
+    assert res.table_contact_stalled is True and res.stalled is False
+    assert res.closed is True and res.holding is True and res.retained_closure is True
+    assert res.align_steps_used <= 3
+    assert res.approach_steps_used <= 9
+    assert res.lift_status == "completed" and res.lift_steps_used <= 11  # ~9 vs old >= 20
+    assert res.steps_used == len(env.actions) <= 24  # well under old ~38 steps
+    assert res.final_xyz[0] == pytest.approx(0.256, abs=0.003)
+    assert res.final_xyz[1] == pytest.approx(-0.146, abs=0.003)
+    assert res.final_xyz[2] == pytest.approx(0.778 + 0.060, abs=0.004)
+
+    # Verify Stage 5 lift executed 2 fine breakaway steps (~3 mm) then coarse (~7.7 mm) climb.
+    lift_start = len(env.actions) - res.lift_steps_used
+    lift_zs = [
+        kin.tcp(kin.fk("right", env.actions[i]["right_arm_joint_state"]))[2]
+        for i in range(lift_start - 1, len(env.actions))
+    ]
+    lift_dz = [lift_zs[i + 1] - lift_zs[i] for i in range(len(lift_zs) - 1)]
+    assert len(lift_dz) >= 8
+    assert all(dz <= 0.0036 for dz in lift_dz[:2])  # 6 mm table breakaway at 3 mm
+    assert all(dz >= 0.006 for dz in lift_dz[2:])  # remainder climbs at 8 mm coarse
+
+    # Non-table thick part + 60 mm lift uses pure LIFT_COARSE_STEP_M (8 steps vs old 12).
+    env_air = _place(FlexibleGripEnvironment(initial_opening=1.0, close_stop=0.25), z=0.845)
+    host_air = NativeToolkit(env_air, None, tmp_path / "thick60_air")
+    raw_air = rvd.delta_grasp(
+        host_air._primitives,
+        {a: list(env_air.joints[a]) for a in kin.ARMS},
+        [0.25, -0.15, 0.815],
+        arm="right",
+        contact_table=False,
+        lift_dxyz=(0.0, 0.0, 0.060),
+    )
+    assert raw_air["status"] == "completed" and raw_air["reached"] is True
+    assert raw_air["lift_step_m"] == pytest.approx(rvd.LIFT_COARSE_STEP_M)
+    assert raw_air["arms"]["right"]["lift_step_m"] == pytest.approx(rvd.LIFT_COARSE_STEP_M)
+    assert raw_air["lift_steps_used"] <= 9  # ceil(60/8) = 8
+
+
+def test_delta_grasp_phased_thin_part_60mm_lift_breakaway_and_slip(tmp_path):
+    # Thin parts (close_stop=0.004 and 0.025) execute 15 mm at 3 mm breakaway (5 steps) then 45 mm at 8 mm (6 steps).
+    for label, stop_val in (("sub3mm", 0.004), ("thin25", 0.025)):
+        env = _place(FlexibleGripEnvironment(initial_opening=1.0, close_stop=stop_val, floor=0.778), z=0.800)
+        host = NativeToolkit(env, None, tmp_path / f"thin60_{label}")
+        raw = rvd.delta_grasp(
+            host._primitives,
+            {a: list(env.joints[a]) for a in kin.ARMS},
+            [0.25, -0.15, 0.778],
+            arm="right",
+            contact_table=True,
+            overdrive_m=0.004,
+            lift_dxyz=(0.0, 0.0, 0.060),
+        )
+        assert raw["status"] == "completed" and raw["reached"] is True
+        assert raw["retained_closure"] is True
+        assert raw["lift_step_m"] == pytest.approx(rvd.FINE_STEP_M)
+        assert 10 <= raw["lift_steps_used"] <= 12  # 5 breakaway + 6 coarse = 11 vs old 20
+        assert raw["final_xyz"][2] == pytest.approx(0.778 + 0.060, abs=0.004)
+
+        lift_start = len(env.actions) - raw["lift_steps_used"]
+        lift_zs = [
+            kin.tcp(kin.fk("right", env.actions[i]["right_arm_joint_state"]))[2]
+            for i in range(lift_start - 1, len(env.actions))
+        ]
+        lift_dz = [lift_zs[i + 1] - lift_zs[i] for i in range(len(lift_zs) - 1)]
+        assert all(dz <= 0.0036 for dz in lift_dz[:5])  # initial 15 mm at 3 mm
+        assert sum(lift_dz[:5]) == pytest.approx(rvd.THIN_BREAKAWAY_M, abs=0.002)
+        assert all(dz >= 0.006 for dz in lift_dz[5:])  # remaining 45 mm climbs coarse
+
+    # Slip detection at z=0.790 (inside 15 mm breakaway) still sets retained_closure=False on 60 mm lift.
+    env_slip = _place(
+        FlexibleGripEnvironment(
+            initial_opening=1.0,
+            close_stop=0.040,
+            floor=0.778,
+            slip_after_lift_z=0.790,
+            slip_to=0.004,
+        ),
+        z=0.800,
+    )
+    host_slip = NativeToolkit(env_slip, None, tmp_path / "thin60_slip")
+    robo_slip = RobodojoOfficialColourRobot(NativeBackend(host_slip))
+    res_slip = robo_slip.delta_grasp(
+        [0.25, -0.15, 0.778],
+        arm="right",
+        contact_table=True,
+        overdrive_m=0.004,
+        lift_dxyz=(0.0, 0.0, 0.060),
+    )
+    assert res_slip.status == "completed" and res_slip.closed_opening == pytest.approx(0.040, abs=0.002)
+    assert res_slip.opening_after_lift == pytest.approx(0.004, abs=0.002)
+    assert res_slip.retained_closure is False
+
+
+def test_delta_grasp_bimanual_asymmetric_contact_table_independent_phases(tmp_path):
+    # Left has contact_table=True (floor 0.778), Right has contact_table=False (in-air target 0.785).
+    # Both hold thick parts (0.25) and lift 48 mm: right must NOT be throttled to 3 mm by left!
+    env = _place(
+        DualFloorGripEnvironment(
+            initial_opening=1.0,
+            close_stop={"left": 0.25, "right": 0.25},
+            floors={"left": 0.778},
+        ),
+        z=0.810,
+    )
+    host = NativeToolkit(env, None, tmp_path / "asym_table")
+    sj = {a: list(env.joints[a]) for a in kin.ARMS}
+
+    res = rvd.delta_grasp(
+        host._primitives,
+        sj,
+        arm="both",
+        left={"target_xyz": [-0.25, -0.15, 0.778], "contact_table": True, "overdrive_m": 0.004},
+        right={"target_xyz": [0.25, -0.15, 0.785], "contact_table": False, "overdrive_m": 0.0},
+        lift_dxyz=(0.0, 0.0, 0.048),
+    )
+    assert res["status"] == "completed" and res["reached"] is True and res["holding"] is True
+    assert res["arms"]["left"]["table_contact_stalled"] is True
+    assert res["arms"]["right"]["table_contact_stalled"] is False
+    # Independent lift_step_m telemetry per arm: left=3 mm (table breakaway), right=8 mm (coarse).
+    assert res["arms"]["left"]["lift_step_m"] == pytest.approx(rvd.FINE_STEP_M)
+    assert res["arms"]["right"]["lift_step_m"] == pytest.approx(rvd.LIFT_COARSE_STEP_M)
+    assert res["lift_step_m"] == pytest.approx(rvd.FINE_STEP_M)
+    assert res["lift_steps_used"] <= 9  # left: 2 (6mm@3mm) + 6 (42mm@8mm) = 8; right: 6 (48mm@8mm)
+
+    # Verify right arm's very first lift step moved ~8 mm (NOT throttled to 3 mm by left's contact_table=True).
+    lift_start = len(env.actions) - res["lift_steps_used"]
+    r_z0 = kin.tcp(kin.fk("right", env.actions[lift_start - 1]["right_arm_joint_state"]))[2]
+    r_z1 = kin.tcp(kin.fk("right", env.actions[lift_start]["right_arm_joint_state"]))[2]
+    l_z0 = kin.tcp(kin.fk("left", env.actions[lift_start - 1]["left_arm_joint_state"]))[2]
+    l_z1 = kin.tcp(kin.fk("left", env.actions[lift_start]["left_arm_joint_state"]))[2]
+    assert (r_z1 - r_z0) >= 0.0065  # right climbed at 8 mm coarse from step 1
+    assert (l_z1 - l_z0) <= 0.0036  # left took 3 mm table breakaway on step 1
+
+
+def test_delta_grasp_bimanual_independent_stall_partial_convergence(tmp_path):
+    # Case 1 (Stage 3 unexpected stall on right, contact_table=False):
+    # Left seats cleanly, closes, and lifts; right stalls, stays open & frozen.
+    env = _place(
+        DualFloorGripEnvironment(
+            initial_opening=1.0,
+            close_stop={"left": 0.20, "right": 0.20},
+            floors={"right": 0.848},
+        ),
+        z=0.86,
+    )
+    host = NativeToolkit(env, None, tmp_path / "indep_s3")
+    sj = {a: list(env.joints[a]) for a in kin.ARMS}
+
+    res = rvd.delta_grasp(
+        host._primitives,
+        sj,
+        arm="both",
+        left=[-0.25, -0.15, 0.825],
+        right=[0.25, -0.15, 0.825],
+        contact_table=False,
+        lift_dxyz=(0.0, 0.0, 0.030),
+        independent_stall=True,
+    )
+    assert res["status"] == "partial" and res["reached"] is False
+    assert res["aligned"] is True and res["closed"] is False and res["holding"] is False
+    assert res["stalled"] is True and res["stop_reason"] == "contact_or_stall"
+    assert res["note"] is not None and "left" in res["note"] and "right" in res["note"]
+    assert "res.arms" in res["note"]
+
+    # Good arm (left) completed full grasp + lift!
+    left_r = res["arms"]["left"]
+    assert left_r["status"] == "completed" and left_r["reached"] is True
+    assert left_r["closed"] is True and left_r["holding"] is True and left_r["retained_closure"] is True
+    assert left_r["lift_status"] == "completed" and left_r["stop_reason"] is None
+    assert left_r["stalled"] is False
+    assert tcp(env, "left")[2] == pytest.approx(0.825 + 0.030, abs=0.004)
+
+    # Failed arm (right) stopped on contact, never closed, skipped lift, stayed open!
+    right_r = res["arms"]["right"]
+    assert right_r["status"] == "stopped" and right_r["reached"] is False
+    assert right_r["closed"] is False and right_r["holding"] is False
+    assert right_r["stalled"] is True and right_r["stop_reason"] == "contact_or_stall"
+    assert right_r["lift_status"] == "skipped"
+    assert right_r["opening"] > 0.95
+    assert tcp(env, "right")[2] == pytest.approx(0.848, abs=0.006)
+    # Right remained stationary & open across left's Stage 4 close and Stage 5 lift.
+    tail_actions = env.actions[-(res["close_steps_used"] + res["lift_steps_used"]) :]
+    assert all(a["right_ee_joint_state"][0] > 0.9 for a in tail_actions)
+    assert all(a["right_arm_joint_state"] == tail_actions[0]["right_arm_joint_state"] for a in tail_actions)
+
+    # Case 2 (Stage 2 align stall on right):
+    # Right hits x_wall during transverse align; left still approaches, closes, and lifts!
+    env2 = _place(
+        DualFloorGripEnvironment(
+            initial_opening=1.0,
+            close_stop={"left": 0.20, "right": 0.20},
+            x_walls={"right": START["right"][0] - 0.003},
+        ),
+        z=0.86,
+    )
+    host2 = NativeToolkit(env2, None, tmp_path / "indep_s2")
+    sj2 = {a: list(env2.joints[a]) for a in kin.ARMS}
+
+    res2 = rvd.delta_grasp(
+        host2._primitives,
+        sj2,
+        arm="both",
+        left=[-0.238, -0.15, 0.835],
+        right=[START["right"][0] - 0.020, -0.15, 0.835],
+        contact_table=False,
+        lift_dxyz=(0.0, 0.0, 0.025),
+        independent_stall=True,
+    )
+    assert res2["status"] == "partial" and res2["reached"] is False and res2["aligned"] is False
+    assert res2["closed"] is False and res2["holding"] is False
+    assert res2["stalled"] is True and res2["stop_reason"] == "contact_or_stall"
+    assert res2["note"] is not None and "left" in res2["note"] and "right" in res2["note"]
+    assert res2["arms"]["left"]["aligned"] is True and res2["arms"]["left"]["status"] == "completed"
+    assert res2["arms"]["left"]["closed"] is True and res2["arms"]["left"]["holding"] is True
+    assert res2["arms"]["left"]["lift_status"] == "completed" and res2["arms"]["left"]["stop_reason"] is None
+    assert tcp(env2, "left")[2] == pytest.approx(0.835 + 0.025, abs=0.004)
+    assert res2["arms"]["right"]["aligned"] is False and res2["arms"]["right"]["status"] == "stopped"
+    assert res2["arms"]["right"]["stalled"] is True and res2["arms"]["right"]["stop_reason"] == "contact_or_stall"
+    assert res2["arms"]["right"]["closed"] is False and res2["arms"]["right"]["holding"] is False
+    assert res2["arms"]["right"]["lift_status"] == "skipped"
+    assert res2["arms"]["right"]["opening"] > 0.95
+    assert tcp(env2, "right")[2] == pytest.approx(0.86, abs=0.003)  # never descended in Stage 3
+
+
+def test_delta_grasp_bimanual_coupled_abort_independent_stall_false(tmp_path):
+    # Stage 3 stall with independent_stall=False: neither arm closes!
+    env = _place(
+        DualFloorGripEnvironment(
+            initial_opening=1.0,
+            close_stop={"left": 0.20, "right": 0.20},
+            floors={"right": 0.848},
+        ),
+        z=0.86,
+    )
+    host = NativeToolkit(env, None, tmp_path / "coupled_s3")
+    sj = {a: list(env.joints[a]) for a in kin.ARMS}
+
+    res = rvd.delta_grasp(
+        host._primitives,
+        sj,
+        arm="both",
+        left=[-0.25, -0.15, 0.825],
+        right=[0.25, -0.15, 0.825],
+        contact_table=False,
+        lift_dxyz=(0.0, 0.0, 0.025),
+        independent_stall=False,
+    )
+    assert res["status"] == "stopped" and res["stalled"] is True and res["reached"] is False
+    assert res["stop_reason"] == "contact_or_stall"
+    assert res["closed"] is False and res["holding"] is False
+    assert res["close_steps_used"] == 0 and res["lift_steps_used"] == 0
+    assert res["arms"]["left"]["closed"] is False and res["arms"]["right"]["closed"] is False
+    assert res["arms"]["left"]["opening"] > 0.95 and res["arms"]["right"]["opening"] > 0.95
+
+    # Stage 2 align stall with independent_stall=False: aborts both before approach or close!
+    env2 = _place(
+        DualFloorGripEnvironment(
+            initial_opening=1.0,
+            x_walls={"right": START["right"][0] - 0.003},
+        ),
+        z=0.86,
+    )
+    host2 = NativeToolkit(env2, None, tmp_path / "coupled_s2")
+    sj2 = {a: list(env2.joints[a]) for a in kin.ARMS}
+
+    res2 = rvd.delta_grasp(
+        host2._primitives,
+        sj2,
+        arm="both",
+        left=[-0.238, -0.15, 0.835],
+        right=[START["right"][0] - 0.020, -0.15, 0.835],
+        contact_table=False,
+        lift_dxyz=(0.0, 0.0, 0.025),
+        independent_stall=False,
+    )
+    assert res2["status"] == "stopped" and res2["stalled"] is True and res2["reached"] is False
+    assert res2["stop_reason"] == "contact_or_stall"
+    assert res2["approach_steps_used"] == 0 and res2["close_steps_used"] == 0 and res2["lift_steps_used"] == 0
+    assert res2["arms"]["left"]["closed"] is False and res2["arms"]["right"]["closed"] is False
+
+
+def test_delta_grasp_bimanual_e2e_robot_independent_stall_seam(tmp_path):
+    # E2E RobodojoOfficialColourRobot -> NativeBackend -> NativeToolkit -> rvd.delta_grasp
+    env = _place(
+        DualFloorGripEnvironment(
+            initial_opening=1.0,
+            close_stop={"left": 0.18, "right": 0.18},
+            floors={"right": 0.848},
+        ),
+        z=0.86,
+    )
+    host = NativeToolkit(env, None, tmp_path / "e2e_indep")
+    robo = RobodojoOfficialColourRobot(NativeBackend(host))
+
+    # Validation rejects non-bool independent_stall in 0 steps.
+    with pytest.raises(ValueError, match="independent_stall"):
+        robo.delta_grasp(
+            arm="both",
+            left=[-0.25, -0.15, 0.83],
+            right=[0.25, -0.15, 0.83],
+            independent_stall=1,  # type: ignore[arg-type]
+        )
+    assert not env.actions
+
+    # Default independent_stall=True achieves partial convergence through the robot wrapper.
+    res_ind = robo.delta_grasp(
+        arm="both",
+        left={"target": [-0.25, -0.15, 0.825], "opening": 0.50},
+        right={"target": [0.25, -0.15, 0.825], "opening": 0.50},
+        lift_dxyz=(0.0, 0.0, 0.025),
+    )
+    assert isinstance(res_ind, DeltaGrasp)
+    assert res_ind.status == "partial" and res_ind.reached is False and res_ind.holding is False
+    assert res_ind.closed is False and res_ind.stalled is True and res_ind.stop_reason == "contact_or_stall"
+    # Pre-open 1.0 -> 0.50 settles in 2 steps via motion._arm_grip_done (1.0 -> 0.65 -> 0.50).
+    assert res_ind.preopen_steps_used == 2
+    assert res_ind.arms["left"]["status"] == "completed" and res_ind.arms["left"]["holding"] is True
+    assert res_ind.arms["left"]["lift_status"] == "completed"
+    assert res_ind.arms["right"]["status"] == "stopped" and res_ind.arms["right"]["closed"] is False
+    assert res_ind.arms["right"]["stalled"] is True and res_ind.arms["right"]["stop_reason"] == "contact_or_stall"
+    assert robo._ledger.records[-1].tool == "delta_grasp"
+
+    # Explicit independent_stall=False aborts both arms cleanly before closing.
+    env_cpl = _place(
+        DualFloorGripEnvironment(
+            initial_opening=1.0,
+            close_stop={"left": 0.18, "right": 0.18},
+            floors={"right": 0.848},
+        ),
+        z=0.86,
+    )
+    host_cpl = NativeToolkit(env_cpl, None, tmp_path / "e2e_cpl")
+    robo_cpl = RobodojoOfficialColourRobot(NativeBackend(host_cpl))
+    res_cpl = robo_cpl.delta_grasp(
+        arm="both",
+        left=[-0.25, -0.15, 0.825],
+        right=[0.25, -0.15, 0.825],
+        lift_dxyz=(0.0, 0.0, 0.025),
+        independent_stall=False,
+    )
+    assert res_cpl.status == "stopped" and res_cpl.stalled is True and res_cpl.close_steps_used == 0
+    assert res_cpl.arms["left"]["closed"] is False and res_cpl.arms["right"]["closed"] is False
+
 
 
 

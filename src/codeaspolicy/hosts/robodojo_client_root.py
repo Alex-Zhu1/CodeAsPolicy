@@ -46,12 +46,27 @@ def with_depth(env_cfg: Path, env_cfg_type: str) -> None:
     camera_file.write_text(yaml.safe_dump(camera, sort_keys=False), encoding="utf-8")
 
 
-def _assets(bench: Path) -> Path | None:
-    """RoboDojo's ``Assets``: in the checkout, or where a packaged runtime is told to look."""
+_ASSETS_SUBDIRS = ("Object", "Robots", "Eval_Layout", "Traj")
 
-    for root in (bench, Path(os.environ.get("ROBODOJO_ASSETS_ROOT") or bench)):
-        if (root / "Assets").is_dir():
-            return (root / "Assets").resolve()
+
+def _assets(bench: Path) -> Path | None:
+    """RoboDojo's ``Assets``: ``ROBODOJO_ASSETS_ROOT`` if set, else ``bench/Assets``."""
+
+    env_override = (os.environ.get("ROBODOJO_ASSETS_ROOT") or "").strip()
+    if env_override:
+        env_path = Path(env_override).expanduser()
+        if (env_path / "Assets").is_dir():
+            return (env_path / "Assets").resolve()
+        if env_path.is_dir() and (
+            env_path.name == "Assets"
+            or any((env_path / sub).is_dir() for sub in _ASSETS_SUBDIRS)
+        ):
+            return env_path.resolve()
+        raise FileNotFoundError(
+            f"ROBODOJO_ASSETS_ROOT={env_override!r} does not contain a valid RoboDojo Assets directory"
+        )
+    if (bench / "Assets").is_dir():
+        return (bench / "Assets").resolve()
     return None
 
 

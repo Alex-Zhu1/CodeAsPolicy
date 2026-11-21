@@ -1870,6 +1870,7 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         lift_dxyz: Sequence[float] | None = None,
         left: Any = None,
         right: Any = None,
+        independent_stall: bool = True,
         align_tol_m: float = 0.0025,
         max_linear_m: float = 0.06,
         max_steps: int = 36,
@@ -1877,12 +1878,10 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         require_current_target: bool = False,
         preview: bool = False,
     ) -> DeltaGrasp:
-        """Compact close-range grasp or in-air handoff clamp from a staged ~2-5 cm hover (single or ``arm="both"``).
+        """Compact grasp/handoff from ~2-5 cm hover (single or ``arm="both"``).
 
-        Runs pre-open -> transverse align -> guarded axial approach to ``target - standoff_m*axis + overdrive_m*axis``
-        -> close -> optional ``lift_dxyz`` (3 mm micro-steps for ``closed_opening <= 0.045``). ``target`` (or
-        ``left``/``right`` targets/spec dicts when ``arm="both"``) accepts ``[x,y,z]``, ``Pose``, or perception
-        results with ``xyz``. ``contact_table=True`` seats on table in 3 mm steps. ``preview=True`` runs 0-step preflight.
+        Pre-open -> 5 mm align -> phased approach (8->3 mm table / 8->5 mm free) -> close -> phased ``lift_dxyz``
+        (3 mm breakaway -> 8 mm). ``independent_stall=True`` closes/lifts seated arm if other stalls (check ``res.arms``).
         """
         if type(preview) is not bool:
             raise ValueError("preview must be bool")
@@ -1891,6 +1890,7 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         kwargs, targets_to_check = self._delta_grasp_kwargs(
             target, arm, axis, standoff_m, overdrive_m, opening, contact_table,
             lift_dxyz, left, right, align_tol_m, max_linear_m, max_steps, reserve_steps,
+            independent_stall,
         )
         if require_current_target:
             for item in targets_to_check:
@@ -3299,9 +3299,12 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
     def _delta_grasp_kwargs(
         self, target, arm, axis, standoff_m, overdrive_m, opening, contact_table,
         lift_dxyz, left, right, align_tol_m, max_linear_m, max_steps, reserve_steps,
+        independent_stall: bool = True,
     ) -> tuple[dict[str, Any], list[Any]]:
         if arm not in (*self.ARMS, "both"):
             raise ValueError(f"arm must be 'left', 'right' or 'both', got {arm!r}")
+        if type(independent_stall) is not bool:
+            raise ValueError("independent_stall must be bool")
         which = str(arm)
         ax, s_val, o_val, op_val, ct_val, lv, tol = self._validate_delta_grasp_arm_opts(
             axis, standoff_m, overdrive_m, opening, contact_table, lift_dxyz, align_tol_m,
@@ -3390,6 +3393,7 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         kwargs = {
             "target_xyz": None,
             "arm": "both",
+            "independent_stall": independent_stall,
             "left": arm_kwargs["left"],
             "right": arm_kwargs["right"],
             "align_tol_m": tol,

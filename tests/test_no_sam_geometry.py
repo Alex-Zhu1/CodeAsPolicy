@@ -21,8 +21,10 @@ from codeaspolicy.play import build_prompt
 from codeaspolicy.robodojo import (
     CameraRay,
     PixelPoint,
+    PlaneCloud,
     PlanePoint,
     RobodojoRobot,
+    ShapeMatch,
     TriangulatedPoint,
     WorldPoint,
 )
@@ -420,5 +422,223 @@ def test_no_sam_primitive_set_refusal_and_host_sam3_bypass(monkeypatch, tmp_path
     assert "crop_grid" in kt_xpl and "SAM3" not in kt_xpl
     prompt = build_prompt("cells", card, budget_s=900, max_programs=None, primitives="no-sam")
     assert "robo.triangulate(" in prompt and "robo.crop_grid(" in prompt
+    assert "robo.rays_at_z(" in prompt and "robo.match_shapes(" in prompt
     assert "robo.locate(" not in prompt and "SAM3" not in prompt
     _ = render_prompt(card, budget_s=900, primitives="no-sam")
+
+
+def _render_t_prism_mask(
+    view: sight.View,
+    center_xy: tuple[float, float],
+    heading_deg: float,
+    *,
+    base_z: float = 0.765,
+    top_z: float = 0.785,
+) -> np.ndarray:
+    """Render a realistic 3D upright asymmetric T-shaped prism (top + side walls) into ``view``."""
+    # Asymmetric T in local object frame (+x along stem tail so skew > 0 along +x_local):
+    # Crossbar at x in [-0.030, -0.012], y in [-0.032, +0.032]; stem at x in [-0.012, +0.032], y in [-0.010, +0.010].
+    xs = np.arange(-0.032, 0.034, 0.001, dtype=np.float64)
+    ys = np.arange(-0.034, 0.035, 0.001, dtype=np.float64)
+    gx, gy = np.meshgrid(xs, ys)
+    lx, ly = gx.ravel(), gy.ravel()
+    in_bar = (lx >= -0.030) & (lx <= -0.012) & (np.abs(ly) <= 0.032)
+    in_stem = (lx >= -0.012) & (lx <= 0.032) & (np.abs(ly) <= 0.010)
+    keep = in_bar | in_stem
+    local_xy = np.c_[lx[keep], ly[keep]]
+    local_xy = local_xy - local_xy.mean(axis=0)
+
+    rad = math.radians(heading_deg)
+    rot = np.array([[math.cos(rad), -math.sin(rad)], [math.sin(rad), math.cos(rad)]], dtype=np.float64)
+    world_xy = local_xy @ rot.T + np.asarray(center_xy, dtype=np.float64)
+
+    mask = np.zeros(view.shape, dtype=bool)
+    h, w = view.shape
+    for z_lvl in np.linspace(base_z, top_z, 9):
+        pts3 = np.c_[world_xy, np.full(len(world_xy), float(z_lvl), dtype=np.float64)]
+        r, c, depth = view.project(pts3)
+        ok = (depth > 0.01) & (r >= 0) & (r < h - 0.5) & (c >= 0) & (c < w - 0.5)
+        ri = np.rint(r[ok]).astype(np.int64)
+        ci = np.rint(c[ok]).astype(np.int64)
+        mask[ri, ci] = True
+    return mask
+
+
+@pytest.mark.parametrize("camera", ["cam_head", "cam_left_wrist", "cam_right_wrist"])
+def test_rays_at_z_vectorized_points_and_mask_single_rpc(camera: str, monkeypatch):
+    backend, robo = _rgb_model_robot()
+    monkeypatch.setitem(sys.modules, "cv2", None)
+    snap0 = robo.snapshot()
+    backend.calls.clear()
+
+    # 1. Exact parity between vectorized (N, 2) rays_at_z and scalar ray_at_z across all cameras.
+    world_targets = np.array(
+        [[0.00, 0.14, 0.81], [0.02, 0.12, 0.81], [-0.01, 0.15, 0.81], [0.03, 0.13, 0.81]],
+        dtype=np.float64,
+    )
+    pixels = []
+    for pt in world_targets:
+        px = robo.project_point(pt, camera=camera, observation_id=snap0["observation_id"])
+        assert px is not None and px.in_bounds
+        pixels.append((px.row, px.col))
+
+    cloud = robo.rays_at_z(pixels, z=0.81, camera=camera, observation_id=snap0["observation_id"])
+    assert isinstance(cloud, PlaneCloud)
+    assert cloud.count == 4
+    assert cloud.camera == camera
+    assert cloud.z_plane == pytest.approx(0.81)
+    arr = np.asarray(cloud.xyz, dtype=np.float64)
+    assert arr.shape == (4, 3)
+    assert np.max(np.linalg.norm(arr - world_targets, axis=1)) < 1e-7
+    assert np.allclose(cloud.center_xyz, world_targets.mean(axis=0), atol=1e-7)
+    assert backend.calls == []  # Zero extra view_env_state RPCs on cached snapshot!
+
+    # 2. Large boolean mask unprojects in a single vectorized pass without bloating ledger records.
+    mask = np.zeros((480, 640), dtype=bool)
+    r_center, c_center = int(round(pixels[1][0])), int(round(pixels[1][1]))
+    mask[max(0, r_center - 20) : min(480, r_center + 20), max(0, c_center - 20) : min(640, c_center + 20)] = True
+    assert int(mask.sum()) >= 1200
+
+    raw_cloud = robo.rays_at_z(mask, z=0.81, camera=camera, observation_id=snap0["observation_id"])
+    dedup_cloud = robo.rays_at_z(
+        mask, z=0.81, camera=camera, grid_m=0.004, exclude_robot=True, observation_id=snap0["observation_id"]
+    )
+    assert raw_cloud.count == int(mask.sum())
+    assert 10 <= dedup_cloud.count < raw_cloud.count
+    assert backend.calls == []
+
+    # Ledger compactness: no raw pixel arrays or point clouds serialized into kwargs or summary.
+    rec = robo._ledger.records[-1]
+    assert rec.tool == "rays_at_z"
+    assert "xyz" not in rec.summary
+    assert "pixels_or_mask" not in rec.kwargs
+    assert rec.summary["count"] == dedup_cloud.count
+
+    # Rejections match scalar ray_at_z contracts.
+    with pytest.raises(ToolError, match="behind camera"):
+        robo.rays_at_z([(240.0, 320.0)], z=2.5, camera="cam_head")
+    with pytest.raises(ToolError, match="Empty mask"):
+        robo.rays_at_z(np.zeros((480, 640), dtype=bool), z=0.765, camera="cam_head")
+    with pytest.raises(ValueError):
+        robo.rays_at_z(np.zeros((10, 10), dtype=bool), z=0.765, camera="cam_head")
+
+
+def test_match_shapes_oblique_asymmetric_prism_and_map_point():
+    _, robo = _rgb_model_robot()
+    view = sight.head_view()
+
+    src_ctr = (-0.070, -0.180)
+    dst_ctr = (0.072, -0.192)
+    src_heading = -177.5
+    true_delta_yaw = 126.3
+    dst_heading = ((src_heading + true_delta_yaw + 180.0) % 360.0) - 180.0
+
+    src_mask = _render_t_prism_mask(view, src_ctr, src_heading, base_z=0.765, top_z=0.785)
+    dst_mask = _render_t_prism_mask(view, dst_ctr, dst_heading, base_z=0.765, top_z=0.785)
+
+    # Naive 2D pixel PCA suffers severe oblique foreshortening + 180-deg sign ambiguity (> 5 deg error).
+    rc_s = np.argwhere(src_mask).astype(np.float64)
+    rc_d = np.argwhere(dst_mask).astype(np.float64)
+    _, v_s = np.linalg.eigh(np.cov(rc_s.T))
+    _, v_d = np.linalg.eigh(np.cov(rc_d.T))
+    ang2d_s = math.degrees(math.atan2(v_s[0, 1], v_s[1, 1]))
+    ang2d_d = math.degrees(math.atan2(v_d[0, 1], v_d[1, 1]))
+    naive_diff = abs(((ang2d_d - ang2d_s + 180.0) % 180.0) - (true_delta_yaw % 180.0))
+    assert naive_diff > 5.0
+
+    # Single-mask mode recovers directed 3D center, dimensions, and asymmetry-disambiguated heading.
+    single = robo.match_shapes(src_mask, z_src=0.785, base_z=0.765)
+    assert isinstance(single, ShapeMatch)
+    assert single.matched is False
+    assert single.delta_yaw_deg is None
+    assert math.hypot(single.center_xyz[0] - src_ctr[0], single.center_xyz[1] - src_ctr[1]) < 0.004
+    assert 0.055 <= single.length_m <= 0.072
+    assert 0.055 <= single.width_m <= 0.072
+    with pytest.raises(ValueError, match="matched=True"):
+        single.map_point((-0.05, -0.18, 0.780))
+
+    # Full-circle 3D SE(2) registration recovers exact yaw (< 1.0 deg) and XY (< 2.5 mm) without 180-deg flip.
+    m = robo.match_shapes(src_mask, dst_mask, z_src=0.785, z_dst=0.785, base_z=0.765)
+    assert m.matched is True
+    assert m.delta_yaw_deg is not None and m.delta_xy_m is not None and m.rms_error_m is not None
+    yaw_err = abs(((m.delta_yaw_deg - true_delta_yaw + 180.0) % 360.0) - 180.0)
+    assert yaw_err < 1.0
+    true_dx = dst_ctr[0] - src_ctr[0]
+    true_dy = dst_ctr[1] - src_ctr[1]
+    assert math.hypot(m.delta_xy_m[0] - true_dx, m.delta_xy_m[1] - true_dy) < 0.0025
+    assert m.rms_error_m < 0.002
+
+    # Off-centre grasp point on the stem maps accurately (< 2.5 mm) while preserving input z.
+    rad_s = math.radians(src_heading)
+    stem_local = np.array([0.020, 0.0], dtype=np.float64)
+    grasp_src = (
+        src_ctr[0] + math.cos(rad_s) * stem_local[0],
+        src_ctr[1] + math.sin(rad_s) * stem_local[0],
+        0.780,
+    )
+    rad_d = math.radians(dst_heading)
+    expected_grasp_dst = (
+        dst_ctr[0] + math.cos(rad_d) * stem_local[0],
+        dst_ctr[1] + math.sin(rad_d) * stem_local[0],
+        0.780,
+    )
+    mapped_grasp = m.map_point(grasp_src)
+    assert mapped_grasp[2] == pytest.approx(0.780)
+    assert math.hypot(mapped_grasp[0] - expected_grasp_dst[0], mapped_grasp[1] - expected_grasp_dst[1]) < 0.0025
+
+
+def test_match_shapes_cross_height_and_historical_dst_snapshot():
+    backend, robo = _rgb_model_robot()
+    snap0 = robo.snapshot()
+
+    # Historical reference pad on tabletop z = 0.765 in cam_head at step 0.
+    head_v = sight.head_view()
+    pad_ctr = (-0.04, 0.08)
+    pad_heading = 32.0
+    pad_mask_0 = _render_t_prism_mask(head_v, pad_ctr, pad_heading, base_z=0.765, top_z=0.765)
+
+    # Move arm so a new snapshot has a shifted wrist camera aimed cleanly at the part, and observe at z = 0.782.
+    part_ctr = (-0.055, 0.065)
+    part_heading = -18.0
+    vp = robo.view_pose((part_ctr[0], part_ctr[1], 0.782), arm="left", distance_m=0.26)
+    assert vp.ok and vp.pose is not None
+    from codeaspolicy.hosts import robodojo_kinematics as kin
+
+    fk_l = kin.fk("left", vp.joints)
+    eef_pos = fk_l[:3, 3].tolist()
+    eef_quat = list(kin.quat_wxyz(fk_l[:3, :3]))
+    robo.set_gripper("left", robo.OPEN)
+    backend.steps[-1]["state"]["image_state"]["left_ee_pose"] = [*eef_pos, *eef_quat]
+    snap1 = robo.snapshot()
+    meta_w = robo.camera_meta("cam_left_wrist", observation_id=snap1["observation_id"])
+    wrist_v = sight.View(meta_w["intrinsic_matrix"], meta_w["extrinsic_matrix"], (480, 640))
+
+    part_mask_1 = _render_t_prism_mask(wrist_v, part_ctr, part_heading, base_z=0.782, top_z=0.782)
+
+    m = robo.match_shapes(
+        part_mask_1,
+        pad_mask_0,
+        z_src=0.782,
+        z_dst=0.765,
+        cam_src="cam_left_wrist",
+        cam_dst="cam_head",
+        observation_id=snap1["observation_id"],
+        dst_observation_id=snap0["observation_id"],
+    )
+    assert m.matched is True
+    assert abs(((m.delta_yaw_deg - 50.0 + 180.0) % 360.0) - 180.0) < 1.2
+    assert math.hypot(m.delta_xy_m[0] - 0.015, m.delta_xy_m[1] - 0.015) < 0.003
+
+    # Provenance & currency bind to src snapshot (snap1), compatible with monitor & ActionContract.
+    assert robo.perception_is_current(m) is True
+    assert robo.require_current(m) is m
+    elem = monitor_mod.from_pose("shape_ref", m)
+    assert elem.is_current(robo) is True
+    contract = ActionContract(robo)
+    configured = contract.configure({"constraints": {"keep_out": [m]}})
+    assert len(configured["constraints"]["keep_out"]) == 1
+
+    robo.set_gripper("right", robo.OPEN)
+    assert robo.perception_is_current(m) is False
+    with pytest.raises(ToolError, match="stale"):
+        robo.require_current(m)

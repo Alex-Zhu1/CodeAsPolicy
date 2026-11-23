@@ -45,11 +45,14 @@ from .robodojo import (
     ObjectPose,
     Pick,
     PixelPoint,
+    PlaneCloud,
     PlanePoint,
     RobodojoRobot,
     Segment,
+    ShapeMatch,
     State,
     TriangulatedPoint,
+    ViewSolution,
     VisualAlign,
     Wait,
     WorldPoint,
@@ -79,42 +82,25 @@ class SeenPoint(WorldPoint):
 class RobodojoOfficialColourRobot(RobodojoRobot):
     """The RoboDojo dual-arm station: two 6-DoF ARX-X5 arms with parallel grippers at a table.
 
-    World frame: x runs across the table (the LEFT arm is at negative x and
-    appears on the LEFT of the head image), y points away from the robot
-    towards the far edge of the table, z is up; metres. State and ``Pose``
-    orientations are unit quaternions [w, x, y, z]; ``move_to`` uses the
-    gripper angles below, not generic XYZ Euler angles. The arms are
-    ``"left"`` and ``"right"``
-    (``robo.LEFT`` / ``robo.RIGHT``). ``move_to`` names one arm and
-    holds the other; ``move_both`` moves both on one native action clock.
-    Choose roles, ordering and recovery in your Python program.
+    World frame (m): ``"left"`` arm (``robo.LEFT``) at ``-x`` (left in ``cam_head``),
+    ``"right"`` (``robo.RIGHT``) at ``+x``, ``+y`` away, ``+z`` up; bases at ``x = ±0.30, y = -0.45``,
+    table at ``z = 0.765``. State/``Pose`` orientations are unit quaternions ``[w, x, y, z]``.
 
-    ``move_to`` drives an arm's GRASP POINT, the middle of the finger pads
-    (``state().left.tcp_pos``), to a world position, with an orientation given
-    in degrees: ``pitch`` is how far the gripper points below the horizontal
-    (0 level, 90 straight down), ``yaw`` the heading of the pointing direction
-    on the table (0 away from the robot, +90 towards the robot's left, -90
-    towards its right) and ``roll`` the turn of the fingers about the pointing
-    direction (0: side by side, as at the start).  Pointing straight down, the
-    fingers close along the line at ``yaw`` degrees from +x (counter-clockwise
+    Targets drive the GRASP POINT ``state().left.tcp_pos`` (finger-pad centre) with degrees
+    ``pitch`` (0 level, 90 straight down), ``yaw`` (0 away, +90 left, -90 right), ``roll`` (about
+    pointing axis; 0 side-by-side). Pointing straight down, fingers close along ``yaw`` degrees
+    from +x (counter-clockwise
     seen from above): ``locate``'s ``grasp_yaw`` is that line across an
     object's narrow side.  The table
-    surface is at z = 0.765; the arms stand on it at x = -0.30 and +0.30,
-    y = -0.45.
+    surface is at z = 0.765.
 
-    Two gripper conventions, do not mix them up.  COMMANDS are signed:
-    ``robo.CLOSE`` (1) closes, ``robo.OPEN`` (-1) opens, ``robo.KEEP`` (0)
-    retains the last command. ``move_both`` uses 'close'/'open'/'keep'.
-    Gripper commands in either motion take effect from its first native action,
-    not on arrival; use a separate close/open call when timing requires it.
-    MEASUREMENTS (``state().left.gripper``,
-    ``Gripper.opening``) are openings: 1.0 = open, 0.0 = closed on nothing.
+    Gripper COMMANDS are signed: ``robo.CLOSE`` (1), ``robo.OPEN`` (-1), ``robo.KEEP`` (0)
+    (``move_both`` uses ``'close'/'open'/'keep'``; motion grip acts from the first step).
+    MEASUREMENTS (``state().left.gripper``, ``Gripper.opening``) read 1.0 open, 0.0 closed.
 
     Every native action (one step of ``move_to``, ``set_gripper`` or
     ``home``, one VLA action) counts against the episode's
-    native-action budget; when it is spent the state reports ``truncated``
-    and motion calls raise ``EpisodeFinished``.  Motion calls block until the
-    primitive finishes and return a typed result; nothing is queued.
+    native-action budget; when spent, ``state().truncated`` is True and motions raise ``EpisodeFinished``.
 
     Perception is from colour images alone; there is no depth image.  A fixed
     head camera (``cam_head``, the whole table) and one wrist camera per arm
@@ -148,10 +134,13 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         SeenPoint,
         CameraRay,
         PlanePoint,
+        PlaneCloud,
+        ShapeMatch,
         TriangulatedPoint,
         PixelPoint,
         IKSolution,
         DualIKSolution,
+        ViewSolution,
     )
     SAM_REFERENCE_EDITS: ClassVar[tuple[tuple[str, str], ...]] = (
         RobodojoRobot.SAM_REFERENCE_EDITS[0],
@@ -162,8 +151,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             "    ``segment`` / ``back_project`` give a mask centroid and the world point at\n"
             "    one pixel.",
             "``camera_meta`` derives calibrated intrinsics and extrinsics; inspect\n"
-            "    ``image`` / ``crop_grid`` to find ``(row, col)`` features, then map them\n"
-            "    into 3D with ``ray_at_z`` on a known plane or ``triangulate`` /\n"
+            "    ``image`` / ``crop_grid`` to find ``(row, col)`` features or masks, then map them\n"
+            "    into 3D with ``ray_at_z`` / ``rays_at_z`` / ``match_shapes`` on a known plane or ``triangulate`` /\n"
             "    ``observe_object`` across two views: it takes two views to measure an\n"
             "    unknown height.",
         ),
@@ -338,9 +327,12 @@ __all__ = [
     "IKSolution",
     "ObjectSight",
     "PixelPoint",
+    "PlaneCloud",
     "PlanePoint",
     "RobodojoOfficialColourRobot",
     "SeenPoint",
+    "ShapeMatch",
     "TriangulatedPoint",
+    "ViewSolution",
     "Wait",
 ]

@@ -1,7 +1,8 @@
 """Bounded dual-arm trajectories over RoboDojo's single native action clock.
 
 No threads, no hidden object state, no silent sequential fallback. Geometry
-checks cover sampled arm/table clearance only; inter-arm collision and force
+checks cover sampled arm/table and 3D inter-arm envelope clearance (fingers,
+crossbar, camera housing, forearms); scene/held-object collision and force
 control are deliberately not advertised.
 """
 
@@ -45,10 +46,152 @@ def _errors(now, target):
     )
 
 
+def check_inter_arm_ways(
+    snap: dict,
+    ways: list[dict],
+    *,
+    grippers: dict[str, str] | None = None,
+) -> tuple[str | None, list[str]]:
+    """Check planned waypoints and timed substeps for 3D inter-arm envelope clearance.
+
+    When the arms start clear, any sampled violation rejects the trajectory. When the
+    arms already start inside ``min_clearance_m``, trajectories are permitted iff no
+    sample worsens clearance (``dist >= start_dist - 0.001``) and the final sample either
+    clears all violations or strictly increases clearance (``final_dist > start_dist + 0.002``).
+    """
+    inter_fn = getattr(kin, "inter_arm_violations", None)
+    if not callable(inter_fn) or not ways:
+        return None, []
+    min_dist_fn = getattr(
+        kin, "inter_arm_min_distance", getattr(kin, "_inter_arm_min_distance", None)
+    )
+    openings = snap.get("opening") or {}
+
+    def _safe_opening(arm: str) -> float:
+        val = openings.get(arm, 0.5)
+        return float(val) if isinstance(val, (int, float)) and math.isfinite(val) else 0.5
+
+    start_left_op = _safe_opening("left")
+    start_right_op = _safe_opening("right")
+    grips = grippers or {}
+    travel_left_op = 1.0 if grips.get("left") == "open" else start_left_op
+    travel_right_op = 1.0 if grips.get("right") == "open" else start_right_op
+    start_left = np.asarray(snap["joints"]["left"], float)
+    start_right = np.asarray(snap["joints"]["right"], float)
+
+    def _fail(violations) -> tuple[str, list[str]]:
+        viols = [str(v) for v in violations]
+        return f"inter_arm_collision: {', '.join(viols)}", viols
+
+    start_violations = list(
+        inter_fn(
+            start_left, start_right, left_opening=start_left_op, right_opening=start_right_op
+        )
+    )
+    start_dist = None
+    if start_violations:
+        if callable(min_dist_fn):
+            start_dist = float(
+                min_dist_fn(
+                    start_left,
+                    start_right,
+                    left_opening=start_left_op,
+                    right_opening=start_right_op,
+                )
+            )
+        final_joints = ways[-1]["joints"]
+        final_left = np.asarray(final_joints.get("left", start_left), float)
+        final_right = np.asarray(final_joints.get("right", start_right), float)
+        final_violations = list(
+            inter_fn(
+                final_left,
+                final_right,
+                left_opening=travel_left_op,
+                right_opening=travel_right_op,
+            )
+        )
+        if final_violations:
+            if start_dist is None or not callable(min_dist_fn):
+                return _fail(final_violations)
+            final_dist = float(
+                min_dist_fn(
+                    final_left,
+                    final_right,
+                    left_opening=travel_left_op,
+                    right_opening=travel_right_op,
+                )
+            )
+            if final_dist <= start_dist + 0.002:
+                return _fail(final_violations)
+
+    prev_left, prev_right = start_left, start_right
+    last_left, last_right = start_left, start_right
+
+    def _check_pair(lq, rq):
+        violations = list(
+            inter_fn(lq, rq, left_opening=travel_left_op, right_opening=travel_right_op)
+        )
+        if not violations:
+            return None, []
+        if not start_violations:
+            return _fail(violations)
+        if start_dist is None or not callable(min_dist_fn):
+            return _fail(violations)
+        dist = float(
+            min_dist_fn(lq, rq, left_opening=travel_left_op, right_opening=travel_right_op)
+        )
+        if dist < start_dist - 0.001:
+            return _fail(violations)
+        return None, []
+
+    for way in ways:
+        samples = []
+        block = way.get("trajectory")
+        if block:
+            for row in block["positions"]:
+                samples.append((np.asarray(row[:6], float), np.asarray(row[6:12], float)))
+        joints = way["joints"]
+        samples.append((
+            np.asarray(joints.get("left", start_left), float),
+            np.asarray(joints.get("right", start_right), float),
+        ))
+        last_idx = len(samples) - 1
+        for idx, (lq, rq) in enumerate(samples):
+            jump = max(
+                float(np.max(np.abs(lq - prev_left))),
+                float(np.max(np.abs(rq - prev_right))),
+            )
+            if jump > 0.15:
+                n_sub = min(16, math.ceil(jump / 0.15))
+                for k in range(1, n_sub):
+                    alpha = k / n_sub
+                    ilq = prev_left + alpha * (lq - prev_left)
+                    irq = prev_right + alpha * (rq - prev_right)
+                    reason, viols = _check_pair(ilq, irq)
+                    if reason is not None:
+                        return reason, viols
+                    last_left, last_right = ilq, irq
+            since_checked = max(
+                float(np.max(np.abs(lq - last_left))),
+                float(np.max(np.abs(rq - last_right))),
+            )
+            if idx == last_idx or since_checked >= 0.02:
+                reason, viols = _check_pair(lq, rq)
+                if reason is not None:
+                    return reason, viols
+                last_left, last_right = lq, rq
+            prev_left, prev_right = lq, rq
+    return None, []
+
+
 def capabilities(primitives, *, status=None):
     """One capability description for the live API and startup task cards."""
     from .robodojo_intent import capabilities as intent_capabilities
 
+    has_inter_arm = callable(getattr(kin, "inter_arm_violations", None))
+    collision_checks = ["sampled_arm_table"] + (
+        ["sampled_inter_arm_envelope"] if has_inter_arm else []
+    )
     return dict(
         motion_intents=intent_capabilities(),
         modes=["synchronized"],
@@ -59,8 +202,8 @@ def capabilities(primitives, *, status=None):
         grippers=["keep", "open", "close"],
         relative_pose="sampled_path_and_native_feedback",
         keep_initial="last command; measured opening only if no command has been recorded",
-        collision_checks=["sampled_arm_table"],
-        inter_arm_clearance=False,
+        collision_checks=collision_checks,
+        inter_arm_clearance=has_inter_arm,
         object_collision=False,
         **trajectory.capabilities(primitives, status=status),
         synchronized="shared Cartesian progress; bounded measured tracking, not rigid coupling",
@@ -234,11 +377,16 @@ class Controller:
                 result["planned_path"] = plan["planned_path"]
             if "goal_joints" in plan:
                 result["goal_joints"] = plan["goal_joints"]
+            if "inter_arm_violations" in plan:
+                result["inter_arm_violations"] = list(plan["inter_arm_violations"])
+            if "inter_arm_note" in plan:
+                result["note"] = plan["inter_arm_note"]
             if preview:
                 result.update(preview=True, replan_before_dispatch=True)
             return result
 
-        if require_inter_arm_clearance:
+        has_inter_arm = callable(getattr(kin, "inter_arm_violations", None))
+        if require_inter_arm_clearance and not has_inter_arm:
             return reject("unsupported: inter-arm collision geometry")
         if snap is None or not self._same(snap):
             return reject("stale_observation")
@@ -625,14 +773,28 @@ class Controller:
                 result = reject("planned_path_exceeds_native_step_budget")
                 result["planned_steps"] = len(ways)
                 return result
+        if has_inter_arm:
+            inter_reason, inter_viols = check_inter_arm_ways(snap, ways, grippers=commands)
+            if inter_reason is not None:
+                plan["inter_arm_violations"] = inter_viols
+                plan["inter_arm_note"] = (
+                    f"Rejected planned motion before dispatch: inter-arm clearance violation "
+                    f"({', '.join(inter_viols)})."
+                )
+                return reject(inter_reason)
         checked = [
             "both_arm_ik",
             "sampled_arm_table",
+            *(["sampled_inter_arm_envelope"] if has_inter_arm else []),
             "joint_step_limit",
             "joint_fallback_swing" if used_joint_fallback else "tcp_step_limit",
         ]
         if clock is not None:
-            checked.extend(["timed_joint_derivative_limits", "substep_arm_table"])
+            checked.extend([
+                "timed_joint_derivative_limits",
+                "substep_arm_table",
+                *(["substep_inter_arm_envelope"] if has_inter_arm else []),
+            ])
         if keep_relative:
             checked.append("sampled_relative_tcp_pose")
         plan.update(

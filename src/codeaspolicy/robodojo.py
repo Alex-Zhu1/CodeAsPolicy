@@ -78,15 +78,7 @@ HOME_TOL_RAD = 0.01
 
 @dataclass(frozen=True)
 class ArmState:
-    """One arm at a recorded step.
-
-    tcp_pos: world grasp-point [x, y, z] (m), middle of finger pads, 0.145 m ahead of eef_pos.
-    pitch / yaw / roll: gripper orientation (deg); pitch 0 level / 90 down, yaw heading (+90 left),
-        roll about pointing axis (at pitch=90, yaw sets jaw-closing line, roll=0).
-    eef_pos / eef_quat: wrist-flange position (m) and unit quaternion [w, x, y, z].
-    gripper: measured opening (1.0 open, 0.0 closed; held width ~= 0.002 + 0.109 * gripper m).
-    joints: six joint angles (rad); joints[5] rotates fingers about pointing axis.
-    """
+    """Arm snapshot: ``tcp_pos`` [x,y,z] m (0.145 m ahead of ``eef_pos``); ``pitch``/``yaw``/``roll`` deg (pitch 90 down -> yaw sets jaw line); ``gripper`` 1.0 open / 0.0 closed; ``joints`` 6 rad."""
 
     tcp_pos: tuple[float, float, float]
     pitch: float
@@ -215,12 +207,7 @@ class Pick:
 
 @dataclass(frozen=True)
 class Nudge:
-    """Outcome of ``nudge``.
-
-    status: completed | stopped (contact_or_stall) | partial | rejected (0 steps).
-    achieved: measured ``dxyz`` (m) and ``dpitch``/``dyaw``/``droll`` (deg) in requested frame.
-    stalled: kinematic progress stall (not force); inspect wrist view. ``arms`` holds both if arm="both".
-    """
+    """Outcome of ``nudge`` (status: completed | stopped | partial | rejected; ``achieved`` has ``dxyz`` m & angle deltas deg; ``stalled`` is kinematic stall, not force)."""
 
     arm: str
     frame: str
@@ -247,11 +234,7 @@ class Nudge:
 
 @dataclass(frozen=True)
 class FeatureAlignment:
-    """Outcome of ``align_feature``.
-
-    status: completed | stopped (contact_or_stall) | partial | planned (preview) | rejected (0 steps).
-    aligned: transverse error <= align_tol_m. stroke_status / achieved_stroke_m report optional stroke.
-    """
+    """Outcome of ``align_feature`` (``aligned`` when transverse error <= ``align_tol_m``; ``stroke_status``/``achieved_stroke_m`` report stroke)."""
 
     arm: str
     status: str
@@ -293,12 +276,7 @@ class FeatureAlignment:
 
 @dataclass(frozen=True)
 class DeltaGrasp:
-    """Outcome of ``delta_grasp``.
-
-    status: completed | stopped | partial | planned (preview) | rejected (0 steps).
-    table_contact_stalled: guarded tabletop seating occurred before close.
-    closed_opening / opening_after_lift / retained_closure / holding / width_m: grasp telemetry.
-    """
+    """Outcome of ``delta_grasp`` (``table_contact_stalled`` flags tabletop seating; ``closed_opening``/``retained_closure``/``holding``/``width_m`` report grasp)."""
 
     arm: str
     status: str
@@ -412,6 +390,57 @@ class PlanePoint(WorldPoint):
 
 
 @dataclass(frozen=True, repr=False)
+class PlaneCloud(PerceptionResult):
+    """Outcome of ``rays_at_z``: ``count`` world ``xyz`` points (m) and ``center_xyz`` on ``z_plane``."""
+
+    xyz: tuple[tuple[float, float, float], ...]
+    center_xyz: tuple[float, float, float]
+    count: int
+    camera: str
+    z_plane: float = 0.765
+    grid_m: float | None = None
+    provenance: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True, repr=False)
+class ShapeMatch(PerceptionResult):
+    """Outcome of ``match_shapes``: 3D ``center_xyz``/``heading_deg``/``grasp_yaw`` & SE(2) ``delta_xy_m``/``delta_yaw_deg``/``rms_error_m`` (``.map_point(xyz)``)."""
+
+    center_xyz: tuple[float, float, float]
+    heading_deg: float
+    grasp_yaw: float
+    length_m: float
+    width_m: float
+    anisotropy: float
+    count: int
+    camera: str
+    z_plane: float
+    matched: bool = False
+    target_center_xyz: tuple[float, float, float] | None = None
+    delta_xy_m: tuple[float, float] | None = None
+    delta_yaw_deg: float | None = None
+    rms_error_m: float | None = None
+    provenance: dict[str, Any] | None = None
+
+    def map_point(self, xyz: Sequence[float]) -> tuple[float, float, float]:
+        """Map a world point on the source shape (e.g. off-centre grasp) via the fitted planar SE(2) transform."""
+        if not self.matched or self.delta_xy_m is None or self.delta_yaw_deg is None:
+            raise ValueError("map_point requires dst_mask registration (matched=True)")
+        px, py, pz = _floats(xyz, 3, "xyz")
+        cx, cy, _ = self.center_xyz
+        dx, dy = self.delta_xy_m
+        rad = math.radians(self.delta_yaw_deg)
+        c_r, s_r = math.cos(rad), math.sin(rad)
+        rx = px - cx
+        ry = py - cy
+        return (
+            cx + dx + c_r * rx - s_r * ry,
+            cy + dy + s_r * rx + c_r * ry,
+            pz,
+        )
+
+
+@dataclass(frozen=True, repr=False)
 class TriangulatedPoint(PerceptionResult):
     """Outcome of ``triangulate``: 3D midpoint ``xyz`` (m), ray skew ``miss_m`` (<0.005 m typical), ``depths_m``."""
 
@@ -436,12 +465,7 @@ class PixelPoint:
 
 @dataclass(frozen=True)
 class IKSolution:
-    """Outcome of ``ik``: local URDF kinematics check (0 steps).
-
-    ok: reachable within tolerance and clear of table & inter-arm envelopes.
-    min_margin_rad / joint_margins_rad: distance to nearest simulator joint limit (rad).
-    flipped_jaw: True when ``jaw_symmetry=True`` picked the 180-deg rolled jaw branch.
-    """
+    """Outcome of ``ik``: 0-step URDF IK check (``ok`` reachable & clear; ``min_margin_rad`` limit headroom; ``flipped_jaw`` 180-deg jaw roll)."""
 
     ok: bool
     collides: bool
@@ -467,6 +491,25 @@ class DualIKSolution:
     left: IKSolution
     right: IKSolution
     reason: str | None
+
+
+@dataclass(frozen=True)
+class ViewSolution:
+    """Outcome of ``view_pose``: 0-step reachable, unoccluded wrist-camera stereo vantage."""
+
+    ok: bool
+    arm: str
+    camera: str
+    pose: Pose | None
+    joints: tuple[float, ...]
+    pixel: tuple[float, float] | None
+    depth_m: float
+    parallax_deg: float
+    clearance_m: float
+    occluded: bool
+    min_margin_rad: float
+    max_delta_rad: float
+    reason: str | None = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -707,42 +750,25 @@ def _pick_arm(raw: Any) -> dict[str, float]:
 class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBase):
     """The RoboDojo dual-arm station: two 6-DoF ARX-X5 arms with parallel grippers at a table.
 
-    World frame: x runs across the table (the LEFT arm is at negative x and
-    appears on the LEFT of the head image), y points away from the robot
-    towards the far edge of the table, z is up; metres. State and ``Pose``
-    orientations are unit quaternions [w, x, y, z]; ``move_to`` uses the
-    gripper angles below, not generic XYZ Euler angles. The arms are
-    ``"left"`` and ``"right"``
-    (``robo.LEFT`` / ``robo.RIGHT``). ``move_to`` names one arm and
-    holds the other; ``move_both`` moves both on one native action clock.
-    Choose roles, ordering and recovery in your Python program.
+    World frame (m): ``"left"`` arm (``robo.LEFT``) at ``-x`` (left in ``cam_head``),
+    ``"right"`` (``robo.RIGHT``) at ``+x``, ``+y`` away, ``+z`` up; bases at ``x = ±0.30, y = -0.45``,
+    table at ``z = 0.765``. State/``Pose`` orientations are unit quaternions ``[w, x, y, z]``.
 
-    ``move_to`` drives an arm's GRASP POINT, the middle of the finger pads
-    (``state().left.tcp_pos``), to a world position, with an orientation given
-    in degrees: ``pitch`` is how far the gripper points below the horizontal
-    (0 level, 90 straight down), ``yaw`` the heading of the pointing direction
-    on the table (0 away from the robot, +90 towards the robot's left, -90
-    towards its right) and ``roll`` the turn of the fingers about the pointing
-    direction (0: side by side, as at the start).  Pointing straight down, the
-    fingers close along the line at ``yaw`` degrees from +x (counter-clockwise
+    Targets drive the GRASP POINT ``state().left.tcp_pos`` (finger-pad centre) with degrees
+    ``pitch`` (0 level, 90 straight down), ``yaw`` (0 away, +90 left, -90 right), ``roll`` (about
+    pointing axis; 0 side-by-side). Pointing straight down, fingers close along ``yaw`` degrees
+    from +x (counter-clockwise
     seen from above): ``locate``'s ``grasp_yaw`` is that line across an
     object's narrow side.  The table
-    surface is at z = 0.765; the arms stand on it at x = -0.30 and +0.30,
-    y = -0.45.
+    surface is at z = 0.765.
 
-    Two gripper conventions, do not mix them up.  COMMANDS are signed:
-    ``robo.CLOSE`` (1) closes, ``robo.OPEN`` (-1) opens, ``robo.KEEP`` (0)
-    retains the last command. ``move_both`` uses 'close'/'open'/'keep'.
-    Gripper commands in either motion take effect from its first native action,
-    not on arrival; use a separate close/open call when timing requires it.
-    MEASUREMENTS (``state().left.gripper``,
-    ``Gripper.opening``) are openings: 1.0 = open, 0.0 = closed on nothing.
+    Gripper COMMANDS are signed: ``robo.CLOSE`` (1), ``robo.OPEN`` (-1), ``robo.KEEP`` (0)
+    (``move_both`` uses ``'close'/'open'/'keep'``; motion grip acts from the first step).
+    MEASUREMENTS (``state().left.gripper``, ``Gripper.opening``) read 1.0 open, 0.0 closed.
 
     Every native action (one step of ``move_to``, ``set_gripper`` or
     ``home``, one VLA action) counts against the episode's
-    native-action budget; when it is spent the state reports ``truncated``
-    and motion calls raise ``EpisodeFinished``.  Motion calls block until the
-    primitive finishes and return a typed result; nothing is queued.
+    native-action budget; when spent, ``state().truncated`` is True and motions raise ``EpisodeFinished``.
 
     Perception is camera based: a fixed head camera (``cam_head``, the whole
     table) and one wrist camera per arm (``cam_left_wrist``,
@@ -780,10 +806,13 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         WorldPoint,
         CameraRay,
         PlanePoint,
+        PlaneCloud,
+        ShapeMatch,
         TriangulatedPoint,
         PixelPoint,
         IKSolution,
         DualIKSolution,
+        ViewSolution,
     )
     NAME: ClassVar[str] = "robodojo"
     #: No success flag while the episode runs (RPent keeps it from its planner
@@ -825,17 +854,12 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
     #: Concise docstring overrides for inherited mixin methods under ``intent_only=True``.
     INTENT_DOC_OVERRIDES: ClassVar[dict[str, str]] = {
         "execute_motion": (
-            "Execute an immutable coarse C2 motion intent for one or both arms (do not wrap in once(); "
-            "completed IDs never move again).\n\n"
-            "left/right: world TCP xyz (keep orientation), Pose, or {'xyz': ..., 'angles': [p, y, r]}; "
-            "omitted arms hold. interaction: 'free' (clear route; falls back to smooth joint swing if "
-            "SLERP hits singularity), 'approach' or 'contact' (strict line). waypoints=[{'left': ..., "
-            "'right': ...}] (1..64) runs one continuous C2 curve. directions={'right': [dx, dy, dz]} "
-            "constrains positive axis travel. holding: 'keep'/'empty'/'retain' (never opens/closes). "
-            "completion: position_m/orientation_deg/verify; constraints: max_tilt_deg/z_bounds/keep_out/"
-            "corridor_m/geometry. max_steps caps cumulative actions; reserve_steps protects cleanup. "
-            "preview=True plans without moving (with optional following=[...]). Resume paused intents "
-            "with resume_motion(intent_id)."
+            "Execute immutable coarse C2 motion for one/both arms (no once(); completed IDs never replay).\n\n"
+            "left/right: TCP xyz, Pose, or {'xyz', 'angles': [p,y,r]} (omitted holds). interaction: 'free' | "
+            "'approach' | 'contact'. waypoints=[...] (1..64) joins C2 legs; directions constrains axis; "
+            "holding: 'keep'|'empty'|'retain'; completion: position_m/orientation_deg/verify; constraints: "
+            "max_tilt_deg/z_bounds/keep_out/corridor_m/geometry; max_steps/reserve_steps; preview=True "
+            "(+following); resume via resume_motion(intent_id)."
         ),
         "motion_status": "Read retained motion intent state without moving or refreshing sensors.",
         "resume_motion": (
@@ -846,14 +870,12 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
             "Report live controller capabilities (speed_control, continuous_trajectory, force_*, collision checks)."
         ),
         "object_ref": (
-            "Register a stable session-local logical object reference (short visible-property phrase; "
-            "0 steps; not physical identity proof)."
+            "Register a stable session-local logical object reference (0 steps; not physical identity proof)."
         ),
         "observe_hold": (
-            "Compare held-object features against the fixed post-closure baseline (0 steps).\n\n"
-            "Returns state ('following'/'relative_motion' in 3D, 'image_consistent'/'image_relative_motion' "
-            "in 2D wrist view, 'conflicting_evidence', or 'unknown'). Pass landmarks on capture_observation_id "
-            "to repair an empty baseline; set reset=True only after a new close command."
+            "Compare held features against post-close baseline (0 steps): returns 'following'/'relative_motion' "
+            "(3D), 'image_consistent'/'image_relative_motion' (2D wrist), 'conflicting_evidence', or 'unknown' "
+            "(landmarks repairs baseline; reset=True after new close)."
         ),
         "snapshot": "Read latest observation metadata (step, observation_id, aligned); refresh=True requests a new capture.",
         "action_receipt": "Return recorded execution receipt(s) for action_id (or all actions if None).",
@@ -886,8 +908,8 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
             "    ``segment`` / ``back_project`` give a mask centroid and the world point at\n"
             "    one pixel.",
             "``camera_meta`` gives calibrated intrinsics and extrinsics; inspect\n"
-            "    ``image`` / ``crop_grid`` to find ``(row, col)`` features, then map them\n"
-            "    into 3D with ``ray_at_z`` on a known plane or ``triangulate`` /\n"
+            "    ``image`` / ``crop_grid`` to find ``(row, col)`` features or masks, then map them\n"
+            "    into 3D with ``ray_at_z`` / ``rays_at_z`` / ``match_shapes`` on a known plane or ``triangulate`` /\n"
             "    ``observe_object`` across two views.",
         ),
         (
@@ -948,6 +970,15 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         "depth_m",
         "depths_m",
         "z_plane",
+        "grid_m",
+        "count",
+        "heading_deg",
+        "anisotropy",
+        "matched",
+        "target_center_xyz",
+        "delta_xy_m",
+        "delta_yaw_deg",
+        "rms_error_m",
         "truncated",
         "step",
         "phase",
@@ -1244,6 +1275,296 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
             depth_m=data["depth_m"],
             camera=cam,
             z_plane=data["z_plane"],
+            provenance=provenance,
+        )
+
+    def _snapshot_robot_state_dict(self, source: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Extract raw arm joint/pose dict for ``robodojo_sight.robot_pixels``."""
+        if isinstance(source, dict):
+            for cand in (
+                source.get("image_state"),
+                (source.get("state") or {}).get("image_state"),
+                (source.get("state") or {}).get("state"),
+                source.get("state"),
+            ):
+                if isinstance(cand, dict) and (
+                    "left_arm_joint_state" in cand or "right_arm_joint_state" in cand
+                ):
+                    return cand
+        try:
+            st = self.state(int(source["step"]) if isinstance(source, dict) and "step" in source else -1)
+            return {
+                "left_arm_joint_state": list(st.left.joints),
+                "right_arm_joint_state": list(st.right.joints),
+                "left_ee_joint_state": [st.left.gripper],
+                "right_ee_joint_state": [st.right.gripper],
+                "left_ee_pose": [*st.left.eef_pos, *st.left.eef_quat],
+                "right_ee_pose": [*st.right.eef_pos, *st.right.eef_quat],
+            }
+        except Exception:
+            return None
+
+    def rays_at_z(
+        self,
+        pixels_or_mask: Any,
+        z: float = 0.765,
+        camera: str = "cam_head",
+        *,
+        base_z: float | None = None,
+        grid_m: float | None = None,
+        exclude_robot: bool = False,
+        observation_id: str | None = None,
+    ) -> PlaneCloud:
+        """0-step batch ``ray_at_z`` for ``(N, 2)`` ``(row, col)`` or ``H×W`` bool mask (``grid_m`` deduplicates cells; ``base_z`` carves oblique walls)."""
+        import numpy as np
+
+        from .hosts import robodojo_sight as sight
+
+        cam = _camera(camera, self.CAMERAS)
+        if type(exclude_robot) is not bool:
+            raise ValueError(f"exclude_robot must be bool, got {exclude_robot!r}")
+        z_f = _floats((z,), 1, "z")[0]
+        base_f = _floats((base_z,), 1, "base_z")[0] if base_z is not None else None
+        grid_f: float | None = None
+        if grid_m is not None:
+            grid_f = _floats((grid_m,), 1, "grid_m")[0]
+            if not (1e-4 <= grid_f <= 0.1):
+                raise ValueError(f"grid_m must be in [0.0001, 0.1] m, got {grid_m!r}")
+        raw_arr = np.asarray(pixels_or_mask)
+        if raw_arr.dtype == np.bool_:
+            if raw_arr.ndim != 2:
+                raise ValueError(f"Boolean mask must be 2D, got shape {raw_arr.shape!r}")
+        else:
+            if raw_arr.size == 0 or np.issubdtype(raw_arr.dtype, np.str_) or np.issubdtype(raw_arr.dtype, np.bytes_):
+                raise ValueError("pixels_or_mask must be non-empty (N, 2) pixels or 2D bool mask")
+            pts_check = np.asarray(pixels_or_mask, dtype=np.float64)
+            if pts_check.ndim != 2 or pts_check.shape[1] != 2 or not np.isfinite(pts_check).all():
+                raise ValueError(f"Pixel coordinates must have shape (N, 2) finite numbers, got {pts_check.shape!r}")
+
+        kwargs: dict[str, Any] = {
+            "camera": cam,
+            "z": z_f,
+            "base_z": base_f,
+            "grid_m": grid_f,
+            "exclude_robot": exclude_robot,
+            "input_kind": "mask" if raw_arr.dtype == np.bool_ else "pixels",
+        }
+        cloud_points: list[tuple[float, float, float]] = []
+
+        def compute(source: dict[str, Any] | None) -> tuple[dict[str, Any], dict[str, Any]]:
+            view, cal_prov = self._camera_view("rays_at_z", cam, source)
+            if raw_arr.dtype == np.bool_ and raw_arr.shape != view.shape:
+                raise ValueError(f"Boolean mask must have shape {view.shape}, got {raw_arr.shape!r}")
+            rob_mask = None
+            if exclude_robot and raw_arr.dtype == np.bool_:
+                st_dict = self._snapshot_robot_state_dict(source)
+                if st_dict is not None:
+                    own_arm = "left" if cam == "cam_left_wrist" else "right" if cam == "cam_right_wrist" else None
+                    rob_mask = sight.robot_pixels(view, st_dict, own=own_arm, between=False)
+            try:
+                res = sight.plane_cloud(
+                    view,
+                    pixels_or_mask,
+                    z_f,
+                    base_z=base_f,
+                    grid_m=grid_f,
+                    robot_mask=rob_mask,
+                )
+            except ValueError as exc:
+                raise ToolError("rays_at_z", str(exc)) from exc
+            xy = res["xy"]
+            cloud_points.clear()
+            cloud_points.extend((float(r[0]), float(r[1]), z_f) for r in xy)
+            mean_xy = xy.mean(axis=0)
+            center = (float(mean_xy[0]), float(mean_xy[1]), z_f)
+            payload: dict[str, Any] = {
+                "camera": cam,
+                "center_xyz": center,
+                "count": int(res["count"]),
+                "z_plane": z_f,
+                "grid_m": grid_f,
+                "calibration": {cam: cal_prov} if cal_prov is not None else None,
+            }
+            assumptions = [f"points lie on horizontal plane world z = {z_f:.6g} m"]
+            if res["prism_carved"] and base_f is not None:
+                assumptions.append(f"upright prism column [{base_f:.6g}, {z_f:.6g}] m carved in {cam}")
+            geometry = {
+                "basis": "calibrated_plane_cloud",
+                "world_frame": "robodojo_world",
+                "length_unit": "m",
+                "table_z_m": z_f,
+                "depth_is_measured": False,
+                "height_prior_used": True,
+                "prior_scope": "horizontal_plane_z",
+                "assumptions": assumptions,
+            }
+            return payload, geometry
+
+        data, provenance = self._local_perception(
+            "rays_at_z", kwargs, compute, observation_id=observation_id
+        )
+        return PlaneCloud(
+            xyz=tuple(cloud_points),
+            center_xyz=data["center_xyz"],
+            count=data["count"],
+            camera=cam,
+            z_plane=data["z_plane"],
+            grid_m=data["grid_m"],
+            provenance=provenance,
+        )
+
+    def match_shapes(
+        self,
+        src_mask: Any,
+        dst_mask: Any = None,
+        *,
+        z_src: float = 0.765,
+        z_dst: float | None = None,
+        base_z: float | None = None,
+        dst_base_z: float | None = None,
+        cam_src: str = "cam_head",
+        cam_dst: str = "cam_head",
+        grid_m: float = 0.002,
+        exclude_robot: bool = False,
+        observation_id: str | None = None,
+        dst_observation_id: str | None = None,
+    ) -> ShapeMatch:
+        """0-step 3D planar footprint & full-circle SE(2) registration from ``src_mask`` to ``dst_mask`` (``m.map_point(xyz)`` maps grasps)."""
+        import numpy as np
+
+        from .hosts import robodojo_sight as sight
+
+        c_src = _camera(cam_src, self.CAMERAS)
+        c_dst = _camera(cam_dst, self.CAMERAS)
+        if type(exclude_robot) is not bool:
+            raise ValueError(f"exclude_robot must be bool, got {exclude_robot!r}")
+        z_s = _floats((z_src,), 1, "z_src")[0]
+        z_d = _floats((z_dst,), 1, "z_dst")[0] if z_dst is not None else z_s
+        b_s = _floats((base_z,), 1, "base_z")[0] if base_z is not None else None
+        b_d = _floats((dst_base_z,), 1, "dst_base_z")[0] if dst_base_z is not None else b_s
+        grid_f = _floats((grid_m,), 1, "grid_m")[0]
+        if not (1e-4 <= grid_f <= 0.1):
+            raise ValueError(f"grid_m must be in [0.0001, 0.1] m, got {grid_m!r}")
+
+        for label, item in (("src_mask", src_mask), *(("dst_mask", dst_mask) for _ in (0,) if dst_mask is not None)):
+            arr = np.asarray(item)
+            if arr.dtype == np.bool_:
+                if arr.ndim != 2:
+                    raise ValueError(f"{label} boolean mask must be 2D, got shape {arr.shape!r}")
+            else:
+                if arr.size == 0 or np.issubdtype(arr.dtype, np.str_) or np.issubdtype(arr.dtype, np.bytes_):
+                    raise ValueError(f"{label} must be 2D bool mask or (N, 2) pixels")
+                pts_c = np.asarray(item, dtype=np.float64)
+                if pts_c.ndim != 2 or pts_c.shape[1] != 2 or not np.isfinite(pts_c).all():
+                    raise ValueError(f"{label} pixel coordinates must have shape (N, 2) finite numbers")
+
+        kwargs: dict[str, Any] = {
+            "cam_src": c_src,
+            "cam_dst": c_dst if dst_mask is not None else None,
+            "z_src": z_s,
+            "z_dst": z_d if dst_mask is not None else None,
+            "base_z": b_s,
+            "dst_base_z": b_d if dst_mask is not None else None,
+            "grid_m": grid_f,
+            "exclude_robot": exclude_robot,
+            "has_dst": dst_mask is not None,
+            "dst_observation_id": dst_observation_id,
+        }
+
+        def compute(source: dict[str, Any] | None) -> tuple[dict[str, Any], dict[str, Any]]:
+            view_s, cal_s = self._camera_view("match_shapes", c_src, source)
+            s_arr = np.asarray(src_mask)
+            if s_arr.dtype == np.bool_ and s_arr.shape != view_s.shape:
+                raise ValueError(f"src_mask must have shape {view_s.shape}, got {s_arr.shape!r}")
+            rob_s = None
+            if exclude_robot and s_arr.dtype == np.bool_:
+                st_s = self._snapshot_robot_state_dict(source)
+                if st_s is not None:
+                    own_s = "left" if c_src == "cam_left_wrist" else "right" if c_src == "cam_right_wrist" else None
+                    rob_s = sight.robot_pixels(view_s, st_s, own=own_s, between=False)
+            try:
+                cloud_s = sight.plane_cloud(view_s, src_mask, z_s, base_z=b_s, grid_m=grid_f, robot_mask=rob_s)
+            except ValueError as exc:
+                raise ToolError("match_shapes", f"src_mask: {exc}") from exc
+
+            cal_map: dict[str, Any] = {}
+            if cal_s is not None:
+                cal_map[c_src] = cal_s
+
+            dst_xy = None
+            if dst_mask is not None:
+                eff_dst_obs = dst_observation_id if dst_observation_id is not None else (
+                    source["observation_id"] if source is not None else observation_id
+                )
+                view_d, cal_d = self._camera_view(
+                    "match_shapes",
+                    c_dst,
+                    source if (dst_observation_id is None and source is not None) else None,
+                    observation_id=eff_dst_obs,
+                )
+                d_arr = np.asarray(dst_mask)
+                if d_arr.dtype == np.bool_ and d_arr.shape != view_d.shape:
+                    raise ValueError(f"dst_mask must have shape {view_d.shape}, got {d_arr.shape!r}")
+                rob_d = None
+                if exclude_robot and d_arr.dtype == np.bool_:
+                    dst_src = (
+                        source
+                        if dst_observation_id is None
+                        else (self._perception_snapshot(dst_observation_id) if self._supports_observation_snapshots else None)
+                    )
+                    st_d = self._snapshot_robot_state_dict(dst_src)
+                    if st_d is not None:
+                        own_d = "left" if c_dst == "cam_left_wrist" else "right" if c_dst == "cam_right_wrist" else None
+                        rob_d = sight.robot_pixels(view_d, st_d, own=own_d, between=False)
+                try:
+                    cloud_d = sight.plane_cloud(view_d, dst_mask, z_d, base_z=b_d, grid_m=grid_f, robot_mask=rob_d)
+                except ValueError as exc:
+                    raise ToolError("match_shapes", f"dst_mask: {exc}") from exc
+                dst_xy = cloud_d["xy"]
+                if cal_d is not None:
+                    cal_map[f"{c_dst}_dst" if c_dst in cal_map else c_dst] = cal_d
+
+            try:
+                reg = sight.match_planar_shapes(
+                    cloud_s["xy"], z_s, dst_xy=dst_xy, z_dst=z_d, grid_m=grid_f
+                )
+            except ValueError as exc:
+                raise ToolError("match_shapes", str(exc)) from exc
+
+            payload: dict[str, Any] = {
+                **reg,
+                "camera": c_src,
+                "calibration": cal_map or None,
+            }
+            geometry = {
+                "basis": "calibrated_planar_se2_registration" if dst_xy is not None else "calibrated_planar_footprint",
+                "world_frame": "robodojo_world",
+                "length_unit": "m",
+                "table_z_m": z_s,
+                "depth_is_measured": False,
+                "height_prior_used": True,
+                "prior_scope": "horizontal_plane_z",
+            }
+            return payload, geometry
+
+        data, provenance = self._local_perception(
+            "match_shapes", kwargs, compute, observation_id=observation_id
+        )
+        return ShapeMatch(
+            center_xyz=data["center_xyz"],
+            heading_deg=data["heading_deg"],
+            grasp_yaw=data["grasp_yaw"],
+            length_m=data["length_m"],
+            width_m=data["width_m"],
+            anisotropy=data["anisotropy"],
+            count=data["count"],
+            camera=c_src,
+            z_plane=data["z_plane"],
+            matched=data["matched"],
+            target_center_xyz=data["target_center_xyz"],
+            delta_xy_m=data["delta_xy_m"],
+            delta_yaw_deg=data["delta_yaw_deg"],
+            rms_error_m=data["rms_error_m"],
             provenance=provenance,
         )
 
@@ -1844,13 +2165,7 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         max_angular_deg: float = 20.0,
         allow_table_contact: bool = False,
     ) -> Nudge:
-        """Guarded short relative TCP move (<= ``max_linear_m`` <= 0.12 m, <= ``max_angular_deg`` <= 45 deg; 0 steps if rejected).
-
-        ``frame`` is ``"world"`` or ``"tcp"`` (+x pointing, +y jaw-closing). ``arm="both"`` takes
-        ``left``/``right`` dicts (``independent_stall=True`` holds a stalled arm while the other finishes).
-        ``compact=True`` steps 5 mm (3 mm with ``allow_table_contact=True`` or ``opening <= 0.045``);
-        ``stop_on_stall=True`` stops on kinematic stall (not force).
-        """
+        """Guarded relative TCP step in ``"world"`` or ``"tcp"`` frame (5/3 mm compact steps; ``arm="both"`` takes ``left``/``right`` dicts; ``stop_on_stall`` is kinematic, not force; 0 steps on refusal)."""
         kwargs = self._nudge_kwargs(dxyz, arm, dpitch, dyaw, droll, gripper, frame, left,
                                     right, stop_on_stall, stall_steps, max_steps,
                                     reserve_steps, compact, max_linear_m, max_angular_deg,
@@ -1878,11 +2193,7 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         require_current_target: bool = False,
         preview: bool = False,
     ) -> DeltaGrasp:
-        """Compact grasp/handoff from ~2-5 cm hover (single or ``arm="both"``).
-
-        Pre-open -> 5 mm align -> phased approach (8->3 mm table / 8->5 mm free) -> close -> phased ``lift_dxyz``
-        (3 mm breakaway -> 8 mm). ``independent_stall=True`` closes/lifts seated arm if other stalls (check ``res.arms``).
-        """
+        """Phased close-range pickup/handoff from ~2-5 cm hover (pre-open -> 5 mm align -> 8->3 mm approach -> close -> ``lift_dxyz``; ``arm="both"`` + ``independent_stall`` supported)."""
         if type(preview) is not bool:
             raise ValueError("preview must be bool")
         if type(require_current_target) is not bool:
@@ -1926,12 +2237,7 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         require_current_feature: bool = True,
         require_current_target: bool = False,
     ) -> FeatureAlignment:
-        """Align held distal ``feature`` to ``target`` perpendicular to ``axis`` with optional guarded stroke (single or ``arm="both"``).
-
-        Accepts ``[x,y,z]``, ``Pose``, or perception results with ``xyz`` (current provenance on ``feature`` by default).
-        For ``arm="both"``, pass ``left``/``right`` dicts with ``feature`` & ``target`` (``independent_stall=False`` for
-        coupled rigid bodies). Optional ``standoff_m`` / ``stroke_m`` / ``stroke_dxyz``. ``preview=True`` runs 0-step preflight.
-        """
+        """Zero transverse error between held ``feature`` and ``target`` perpendicular to ``axis``, with optional guarded ``stroke_m``/``stroke_dxyz`` (``arm="both"`` takes ``left``/``right`` dicts; ``preview=True`` is 0 steps)."""
         if type(preview) is not bool:
             raise ValueError("preview must be bool")
         if type(require_current_feature) is not bool or type(require_current_target) is not bool:
@@ -2093,10 +2399,8 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         left: Any = None,
         right: Any = None,
     ) -> Gripper:
-        """Close (``robo.CLOSE=1``) or open (``robo.OPEN=-1``) one or ``"both"`` grippers without moving arms (2-10 actions).
+        """Close (``robo.CLOSE=1``) or open (``robo.OPEN=-1``, optional ``opening`` in ``(0, 1]``) one or ``"both"`` grippers (`left`/`right` per-arm specs supported).
 
-        Optional ``opening`` in ``(0, 1]`` goes with ``robo.OPEN`` (jaw gap ~= ``0.002 + 0.109 * opening`` m).
-        For ``arm="both"``, pass uniform ``gripper``/``opening`` or per-arm ``left``/``right`` (cmd, ``(cmd, opening)``, or dict).
         ``holding`` is not proof of identity: confirm lift in wrist view or ``locate``.
         """
         if arm not in (*self.ARMS, "both"):
@@ -2369,12 +2673,7 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         opening: float | None = None,
         twist_rad: float = 0.0,
     ) -> IKSolution:
-        """Solve local URDF IK (0 steps) with table, inter-arm, camera-housing, and twist checks.
-
-        ``target`` accepts ``Pose``, ``{"xyz", "angles"}``, ``{"xyz", "quat"}``, or ``xyz``.
-        ``jaw_symmetry=True`` evaluates 0/180 deg jaw roll (housing away, ``twist_rad`` headroom);
-        ``continuous=True`` checks SLERP line from ``seed``; ``check_other_arm=True`` checks ``other_joints``.
-        """
+        """0-step URDF IK with table, inter-arm, camera-housing, and ``twist_rad`` checks (``jaw_symmetry`` flips 180 deg; ``continuous`` checks SLERP)."""
         import inspect
 
         import numpy as np
@@ -2664,13 +2963,7 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         left_twist_rad: float = 0.0,
         right_twist_rad: float = 0.0,
     ) -> DualIKSolution:
-        """Solve joint bimanual URDF IK (0 steps) with table, inter-arm envelope, camera-housing, and line checks.
-
-        Omitted ``left`` or ``right`` holds its seed/current joints. ``jaw_symmetry=True`` jointly evaluates
-        0/180 deg jaw rolls across both arms to maximize ``clearance_m``, turn both ``+z_link6`` camera
-        housings away from each other, and satisfy ``left_twist_rad``/``right_twist_rad``. ``continuous=True``
-        checks synchronized straight-line SLERP trajectories for table and inter-arm clearance.
-        """
+        """0-step joint bimanual URDF IK (omitted arm holds; ``jaw_symmetry`` turns ``+z_link6`` housings away & checks twist; ``continuous`` checks sync SLERP)."""
         import numpy as np
 
         from .hosts import robodojo_kinematics as kin
@@ -3111,6 +3404,146 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
                     )
                 )
         return min(evaluated, key=lambda item: item[0])[1]
+
+    def view_pose(
+        self,
+        target: Any,
+        arm: str = "right",
+        *,
+        reference_camera: str = "cam_head",
+        distance_m: float = 0.24,
+        min_parallax_deg: float = 25.0,
+        seed: Sequence[float] | None = None,
+        other_joints: Sequence[float] | None = None,
+        check_other_arm: bool = True,
+        opening: float | None = None,
+        other_opening: float | None = None,
+        continuous: bool = False,
+    ) -> ViewSolution:
+        """0-step reachable, unoccluded wrist-camera vantage for ``target`` vs ``reference_camera`` (returns TCP ``pose`` + predicted ``pixel``; pass ``other_joints`` for Topology 4)."""
+        from .hosts import robodojo_kinematics as kin
+        from .hosts import robodojo_sight as sight
+
+        which = _arm(arm)
+        other_arm = "right" if which == "left" else "left"
+        own_cam = f"cam_{which}_wrist"
+        ref_cam = _camera(reference_camera, self.CAMERAS)
+        if ref_cam == own_cam:
+            raise ValueError(f"reference_camera must differ from {own_cam!r}")
+        target_xyz = _extract_xyz(target, "target")
+        if (
+            type(check_other_arm) is not bool
+            or type(continuous) is not bool
+            or isinstance(distance_m, bool)
+            or isinstance(min_parallax_deg, bool)
+        ):
+            raise ValueError(
+                "check_other_arm/continuous must be bool; distance_m/min_parallax_deg must be numbers"
+            )
+        dist_f = _floats((distance_m,), 1, "distance_m")[0]
+        if not 0.12 <= dist_f <= 0.55:
+            raise ValueError(f"distance_m must be in [0.12, 0.55], got {distance_m!r}")
+        par_f = _floats((min_parallax_deg,), 1, "min_parallax_deg")[0]
+        if not 0.0 <= par_f <= 85.0:
+            raise ValueError(f"min_parallax_deg must be in [0.0, 85.0], got {min_parallax_deg!r}")
+
+        ops: dict[str, float | None] = {}
+        for side, label, raw_op in (
+            (which, "opening", opening),
+            (other_arm, "other_opening", other_opening),
+        ):
+            if raw_op is None:
+                ops[side] = None
+            else:
+                if isinstance(raw_op, bool):
+                    raise ValueError(f"{label} must be in [0, 1], got {raw_op!r}")
+                val = _floats((raw_op,), 1, label)[0]
+                if not 0.0 <= val <= 1.0:
+                    raise ValueError(f"{label} must be in [0, 1], got {raw_op!r}")
+                ops[side] = val
+
+        need_other_q = check_other_arm or ref_cam != "cam_head"
+        need_state = seed is None or (need_other_q and other_joints is None)
+        state_obj: State | None = None
+        if need_state:
+            state_obj = self._latest_state()
+        elif ops[which] is None or (need_other_q and ops[other_arm] is None):
+            state_obj = self._last_state
+            if state_obj is None:
+                try:
+                    state_obj = self._latest_state()
+                except Exception:  # noqa: BLE001
+                    state_obj = None
+
+        cur_q = (
+            _floats(seed, 6, "seed")
+            if seed is not None
+            else _floats(state_obj.arm(which).joints, 6, "seed")  # type: ignore[union-attr]
+        )
+        other_q: tuple[float, ...] | None = None
+        if need_other_q:
+            if other_joints is not None:
+                other_q = _floats(other_joints, 6, "other_joints")
+            elif state_obj is not None and len(state_obj.arm(other_arm).joints) == 6:
+                other_q = _floats(state_obj.arm(other_arm).joints, 6, "other_joints")
+
+        def _resolved_opening(side: str) -> float:
+            if ops[side] is not None:
+                return float(ops[side])  # type: ignore[arg-type]
+            if state_obj is not None and math.isfinite(state_obj.arm(side).gripper):
+                return max(0.0, min(1.0, float(state_obj.arm(side).gripper)))
+            return 0.5
+
+        arm_op = _resolved_opening(which)
+        other_op = _resolved_opening(other_arm)
+
+        if ref_cam == "cam_head":
+            ref_view = sight.head_view()
+        else:
+            if other_q is None:
+                raise ToolError("view_pose", f"Cannot derive {ref_cam} pose without {other_arm} joints")
+            other_fk = kin.fk(other_arm, other_q)
+            ref_view = sight.wrist_view(
+                [*other_fk[:3, 3].tolist(), *kin.quat_wxyz(other_fk[:3, :3])]
+            )
+
+        try:
+            raw = sight.solve_view_pose(
+                which,
+                target_xyz,
+                ref_view,
+                seed=cur_q,
+                distance_m=dist_f,
+                min_parallax_deg=par_f,
+                other_joints=other_q,
+                check_other_arm=check_other_arm,
+                opening=arm_op,
+                other_opening=other_op,
+                continuous=continuous,
+            )
+        except ValueError as exc:
+            raise ToolError("view_pose", str(exc)) from exc
+
+        pose = (
+            Pose(raw["tcp_xyz"], raw["quat"])
+            if raw["tcp_xyz"] is not None and raw["quat"] is not None
+            else None
+        )
+        return ViewSolution(
+            ok=bool(raw["ok"]),
+            arm=str(raw["arm"]),
+            camera=str(raw["camera"]),
+            pose=pose,
+            joints=tuple(raw["joints"]),
+            pixel=raw["pixel"],
+            depth_m=float(raw["depth_m"]),
+            parallax_deg=float(raw["parallax_deg"]),
+            clearance_m=float(raw["clearance_m"]),
+            occluded=bool(raw["occluded"]),
+            min_margin_rad=float(raw["min_margin_rad"]),
+            max_delta_rad=float(raw["max_delta_rad"]),
+            reason=raw["reason"],
+        )
 
     # -- internals ----------------------------------------------------------
 
@@ -3861,14 +4294,17 @@ __all__ = [
     "ObjectPose",
     "Pick",
     "PixelPoint",
+    "PlaneCloud",
     "PlanePoint",
     "RobodojoRobot",
     "STATEFUL_TOOLS",
     "Segment",
+    "ShapeMatch",
     "State",
     "TCP_OFFSET",
     "TriangulatedPoint",
     "VLA_CHUNK_ACTIONS",
+    "ViewSolution",
     "VisualAlign",
     "Wait",
     "WorldPoint",

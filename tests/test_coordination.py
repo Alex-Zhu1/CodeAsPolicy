@@ -342,16 +342,79 @@ robo.set_gripper('left', robo.OPEN)
     assert env.grips["left"] == 1.0
 
 
-def test_unsupported_geometry_and_relative_preflight_return_rejection(station):
+def test_inter_arm_clearance_and_relative_preflight_behavior(station, monkeypatch):
     env, robo, _ = station
-    assert not robo.motion_capabilities()["inter_arm_clearance"]
-    assert lift(robo, require_inter_arm_clearance=True).status == "rejected"
+    caps = robo.motion_capabilities()
+    assert caps["inter_arm_clearance"] is True
+    assert "sampled_inter_arm_envelope" in caps["collision_checks"]
+    assert caps["object_collision"] is False
+
+    # Clear synchronized dual-arm move succeeds with require_inter_arm_clearance=True
+    clear = lift(robo, require_inter_arm_clearance=True)
+    assert clear.reached and "sampled_inter_arm_envelope" in clear.checked
+    steps_after_clear = len(env.actions)
+
+    # Colliding synchronized dual-arm convergence is rejected in 0 steps (default and explicit flag)
+    q_l = kin.best_solution("left", _pose_mat((-0.08, -0.18, 0.94), 0.0, -90.0, 0.0), env.joints["left"]).q
+    q_r = kin.best_solution("right", _pose_mat((0.08, -0.18, 0.94), 0.0, 90.0, 0.0), env.joints["right"]).q
+    env.joints["left"], env.joints["right"] = list(q_l), list(q_r)
+    env.grips["left"], env.grips["right"] = 0.4, 0.4
+    p_l_in = Pose((-0.01, -0.18, 0.94), kin.quat_wxyz(kin.orientation(0.0, -90.0, 0.0)))
+    p_r_in = Pose((0.01, -0.18, 0.94), kin.quat_wxyz(kin.orientation(0.0, 90.0, 0.0)))
+    for flag in (False, True):
+        rej = robo.move_both(left=p_l_in, right=p_r_in, require_inter_arm_clearance=flag)
+        assert rej.status == "rejected" and rej.steps_used == 0
+        assert rej.stop_reason is not None and rej.stop_reason.startswith("inter_arm_collision:")
+    assert len(env.actions) == steps_after_clear
+
+    # Opening a gripper into a tight orthogonal handoff rejects open-finger wedging in 0 steps
+    q_don = kin.best_solution("left", _pose_mat((-0.03, -0.25, 0.90), 90.0, 90.0, 0.0), [0.0] * 6).q
+    q_rec = kin.best_solution("right", _pose_mat((0.025, -0.25, 0.90), 0.0, 90.0, 90.0), [0.0] * 6).q
+    env.joints["left"], env.joints["right"] = list(q_don), list(q_rec)
+    env.grips["left"], env.grips["right"] = 0.1, 0.35
+    wedge = robo.move_both(
+        right=Pose((0.010, -0.25, 0.90), kin.quat_wxyz(kin.orientation(0.0, 90.0, 90.0))),
+        grippers={"right": "open"},
+    )
+    assert wedge.status == "rejected" and wedge.steps_used == 0
+    assert wedge.stop_reason is not None and wedge.stop_reason.startswith("inter_arm_collision:")
+    assert len(env.actions) == steps_after_clear
+
+    # Tight start: pushing deeper rejects, retreating apart succeeds (never deadlocks)
+    q_lt = kin.best_solution("left", _pose_mat((-0.015, -0.20, 0.95), 0.0, -90.0, 0.0), [0.0] * 6).q
+    q_rt = kin.best_solution("right", _pose_mat((0.015, -0.20, 0.95), 0.0, 90.0, 0.0), [0.0] * 6).q
+    env.joints["left"], env.joints["right"] = list(q_lt), list(q_rt)
+    env.grips["left"], env.grips["right"] = 0.2, 0.2
+    push = robo.move_both(
+        right=Pose((0.005, -0.20, 0.95), kin.quat_wxyz(kin.orientation(0.0, 90.0, 0.0)))
+    )
+    assert push.status == "rejected" and push.stop_reason.startswith("inter_arm_collision:")
+    retreat = robo.move_both(
+        right=Pose((0.075, -0.20, 0.95), kin.quat_wxyz(kin.orientation(0.0, 90.0, 0.0)))
+    )
+    assert retreat.reached
+
+    # Relative pose preflight rejection still rejects cleanly in 0 steps
+    steps_before_rel = len(env.actions)
     obs = robo.observe()
     r = robo.move_both(
         left=obs.left.shifted(dz=0.04), keep_relative=True, position_tolerance_m=0.002
     )
     assert r.status == "rejected" and "relative_pose_constraint" in r.stop_reason
-    assert not env.actions
+    assert len(env.actions) == steps_before_rel
+
+    # If inter-arm collision geometry is unavailable on a host, capabilities and require_inter_arm_clearance reflect it
+    monkeypatch.setattr(kin, "inter_arm_violations", None)
+    assert robo.motion_capabilities()["inter_arm_clearance"] is False
+    assert lift(robo, require_inter_arm_clearance=True).status == "rejected"
+    assert len(env.actions) == steps_before_rel
+
+
+def _pose_mat(xyz, pitch: float, yaw: float, roll: float) -> np.ndarray:
+    t = np.eye(4)
+    t[:3, :3] = kin.orientation(pitch, yaw, roll)
+    t[:3, 3] = xyz
+    return t
 
 
 def test_relative_violation_in_execution_hands_back_to_model(station):
@@ -499,7 +562,8 @@ def test_program_can_branch_on_rejected_motion(station, tmp_path):
         {
             "code": """
 def run(robo):
-    r = robo.move_both(require_inter_arm_clearance=True)
+    obs = robo.observe()
+    r = robo.move_both(right=obs.right.shifted(dx=10.0))
     if not r.reached:
         print(r.status)
 """

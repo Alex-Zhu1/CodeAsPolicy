@@ -143,11 +143,14 @@ def test_orthogonal_coarse_delta_api_prunes_ceremony_while_preserving_runtime(
         "nudge",
         "ik",
         "ik_both",
+        "view_pose",
         "fk",
         "pose_from_axes",
         "crop_grid",
         "triangulate",
         "ray_at_z",
+        "rays_at_z",
+        "match_shapes",
         "object_ref",
         "observe_object",
         "observe_hold",
@@ -637,6 +640,8 @@ def test_no_sam_prompt_exposes_geometry_without_sam3_and_keeps_core_knowledge(mo
         for geom_fn in (
             "camera_ray",
             "ray_at_z",
+            "rays_at_z",
+            "match_shapes",
             "triangulate",
             "project_point",
             "crop_grid",
@@ -652,10 +657,13 @@ def test_no_sam_prompt_exposes_geometry_without_sam3_and_keeps_core_knowledge(mo
         for geom_cls in (
             "CameraRay",
             "PlanePoint",
+            "PlaneCloud",
+            "ShapeMatch",
             "TriangulatedPoint",
             "PixelPoint",
             "IKSolution",
             "DualIKSolution",
+            "ViewSolution",
         ):
             assert f"class {geom_cls}(" in doc
         for hidden_fn in ("locate", "segment", "back_project", "pi0_pick"):
@@ -733,6 +741,7 @@ def test_bimanual_guidance_markers_in_robodojo_intent_and_prompt():
     for marker in (
         'robo.show("all")',
         "robo.ik_both(",
+        "robo.view_pose(",
         'robo.home_pose("left")',
         "Parallel half-zones",
         "Pipelined retreat",

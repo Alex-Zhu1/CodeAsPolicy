@@ -1034,6 +1034,743 @@ def measure(
     }
 
 
+_WRIST_MOUNT_ARR = np.asarray(WRIST_MOUNT, dtype=np.float64)
+_WRIST_MOUNT_INV = np.linalg.inv(_WRIST_MOUNT_ARR)
+_VIEW_WEIGHTS = np.array([2.0, 2.0, 1.5, 1.0, 1.0, 0.5], dtype=np.float64)
+
+
+def _aim_camera_tcp_goal(
+    cam_pos: np.ndarray,
+    target_xyz: np.ndarray,
+    *,
+    target_row: float,
+    target_col: float,
+    cam_roll_deg: float = 0.0,
+) -> np.ndarray:
+    """World 4x4 TCP goal whose wrist camera at ``cam_pos`` projects ``target_xyz`` to ``(target_row, target_col)``."""
+
+    d_vec = target_xyz - cam_pos
+    dist = float(np.linalg.norm(d_vec))
+    d_target = d_vec / dist
+    z0 = -d_target
+    up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    if abs(float(d_target[2])) > 0.98:
+        up = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    x0 = np.cross(d_target, up)
+    x0 /= float(np.linalg.norm(x0))
+    y0 = np.cross(z0, x0)
+    r0 = np.column_stack((x0, y0, z0))
+    if cam_roll_deg != 0.0:
+        r0 = r0 @ kin._rot_z(math.radians(cam_roll_deg))
+
+    cx = IMAGE_SHAPE[1] * 0.5
+    cy = IMAGE_SHAPE[0] * 0.5
+    # Map the desired camera ray u_local -> [0, 0, -1] so R_cam @ u_local == d_target.
+    alpha_x = math.atan2(cy - float(target_row), WRIST_FOCAL_PX)
+    beta_y = math.atan2(float(target_col) - cx, WRIST_FOCAL_PX)
+    r_cam = r0 @ kin._rot_x(-alpha_x) @ kin._rot_y(-beta_y)
+
+    t_world_cam = np.eye(4, dtype=np.float64)
+    t_world_cam[:3, :3] = r_cam
+    t_world_cam[:3, 3] = cam_pos
+    t_world_ee = t_world_cam @ _WRIST_MOUNT_INV
+    goal = np.eye(4, dtype=np.float64)
+    goal[:3, :3] = t_world_ee[:3, :3]
+    goal[:3, 3] = kin.tcp(t_world_ee)
+    return goal
+
+
+def _own_fingers_occlude(
+    view: View,
+    ee_fk: np.ndarray,
+    target_r: float,
+    target_c: float,
+    target_depth: float,
+    opening: float,
+    *,
+    pad_px: float = 14.0,
+) -> bool:
+    """Return True if the arm's own fingers project over ``(target_r, target_c)`` in front of ``target_depth``."""
+
+    rot = ee_fk[:3, :3]
+    at = ee_fk[:3, 3]
+    inner = OWN_FINGER_INNER_M * max(0.0, min(1.0, float(opening)))
+    for sign in (1.0, -1.0):
+        corners = np.array(
+            [
+                [x, sign * y, z]
+                for x in OWN_FINGER_X_M
+                for y in (inner, inner + OWN_FINGER_THICK_M)
+                for z in OWN_FINGER_Z_M
+            ],
+            dtype=np.float64,
+        )
+        r, c, d = view.project(at + corners @ rot.T)
+        front = d > 0.005
+        if not np.any(front):
+            continue
+        if float(np.min(d[front])) >= target_depth:
+            continue
+        if (
+            float(np.min(r[front])) - pad_px <= target_r <= float(np.max(r[front])) + pad_px
+            and float(np.min(c[front])) - pad_px <= target_c <= float(np.max(c[front])) + pad_px
+        ):
+            return True
+    return False
+
+
+def _sight_capsule(p0: np.ndarray, p1: np.ndarray, radius: float) -> tuple:
+    a = (float(p0[0]), float(p0[1]), float(p0[2]))
+    b = (float(p1[0]), float(p1[1]), float(p1[2]))
+    mid = (0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2]))
+    half_len = 0.5 * math.sqrt((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2 + (b[2] - a[2]) ** 2)
+    return (1, "sight", mid, a, b, float(radius), half_len + float(radius))
+
+
+def _other_arm_occludes(
+    cam_pos: np.ndarray,
+    target_xyz: np.ndarray,
+    other_prims: Sequence[tuple],
+    *,
+    tube_radius_m: float = 0.010,
+    finger_clearance_m: float = 0.028,
+    link_clearance_m: float = 0.012,
+) -> bool:
+    """Return True if any other-arm 3D envelope intersects the camera-to-target sight tube."""
+
+    if not other_prims:
+        return False
+    d_vec = target_xyz - cam_pos
+    dist = float(np.linalg.norm(d_vec))
+    if dist <= 0.04:
+        return True
+    u = d_vec / dist
+    p0 = cam_pos + min(0.02, 0.1 * dist) * u
+    p1_link = target_xyz - min(link_clearance_m, 0.25 * dist) * u
+    p1_finger = target_xyz - min(finger_clearance_m, 0.35 * dist) * u
+    cap_link = _sight_capsule(p0, p1_link, tube_radius_m)
+    cap_finger = _sight_capsule(p0, p1_finger, tube_radius_m)
+    for prim in other_prims:
+        cap = cap_finger if prim[1] == "finger" else cap_link
+        ca, cb = cap[2], prim[2]
+        r_sum = cap[-1] + prim[-1]
+        dx, dy, dz = ca[0] - cb[0], ca[1] - cb[1], ca[2] - cb[2]
+        if dx * dx + dy * dy + dz * dz >= r_sum * r_sum + 1e-12:
+            continue
+        if kin._primitive_distance(cap, prim, threshold=0.0) <= 0.0:
+            return True
+    return False
+
+
+def solve_view_pose(
+    arm: str,
+    target_xyz: Sequence[float],
+    ref_view: View,
+    *,
+    seed: Sequence[float],
+    distance_m: float = 0.24,
+    min_parallax_deg: float = 25.0,
+    other_joints: Sequence[float] | None = None,
+    check_other_arm: bool = True,
+    opening: float = 0.5,
+    other_opening: float = 0.5,
+    continuous: bool = False,
+) -> dict[str, Any]:
+    """Search a 0-step reachable, collision-free, unoccluded wrist-camera vantage for ``target_xyz``."""
+
+    kin._check_arm(arm)
+    other_arm = "right" if arm == "left" else "left"
+    target = np.asarray(target_xyz, dtype=np.float64)
+    v_ref = target - np.asarray(ref_view.pos, dtype=np.float64)
+    ref_norm = float(np.linalg.norm(v_ref))
+    if not math.isfinite(ref_norm) or ref_norm < 1e-6:
+        raise ValueError("target coincides with reference camera origin")
+    u_ref = v_ref / ref_norm
+
+    cur = np.asarray(seed, dtype=np.float64)
+    cur_tuple = tuple(float(v) for v in cur)
+    other_q = tuple(float(v) for v in other_joints) if other_joints is not None else None
+    arm_op = max(0.0, min(1.0, float(opening)))
+    other_op = max(0.0, min(1.0, float(other_opening)))
+    base_pos = np.asarray(kin.BASES[arm][0], dtype=np.float64)
+
+    inter_fn = getattr(kin, "inter_arm_violations", None)
+    min_dist_fn = getattr(
+        kin, "inter_arm_min_distance", getattr(kin, "_inter_arm_min_distance", None)
+    )
+    housing_fn = getattr(kin, "housing_exposure_penalty", None)
+    other_prims = (
+        kin._arm_envelopes(other_arm, other_q, other_op)
+        if other_q is not None
+        else ()
+    )
+
+    def _inter_check(q_arm: Sequence[float]) -> tuple[list[str], float]:
+        if not (check_other_arm and other_q is not None and callable(inter_fn)):
+            return [], math.inf
+        if arm == "left":
+            bad = list(inter_fn(q_arm, other_q, left_opening=arm_op, right_opening=other_op))
+            dist = (
+                float(min_dist_fn(q_arm, other_q, left_opening=arm_op, right_opening=other_op))
+                if callable(min_dist_fn)
+                else math.inf
+            )
+        else:
+            bad = list(inter_fn(other_q, q_arm, left_opening=other_op, right_opening=arm_op))
+            dist = (
+                float(min_dist_fn(other_q, q_arm, left_opening=other_op, right_opening=arm_op))
+                if callable(min_dist_fn)
+                else math.inf
+            )
+        return bad, dist
+
+    start_bad, start_clear = _inter_check(cur_tuple) if continuous else ([], math.inf)
+
+    side = 1.0 if arm == "right" else -1.0
+    azimuths_core = tuple(side * a for a in (75.0, 50.0, 95.0, 30.0, 115.0))
+    azimuths_extra = tuple(side * a for a in (10.0, -20.0))
+    elevations_core = (35.0, 52.0, 22.0)
+    elevations_all = (35.0, 52.0, 22.0, 70.0)
+    primary_row = 175.0 if arm_op < 0.35 else 205.0
+    target_col = IMAGE_SHAPE[1] * 0.5
+    zero_seed = (0.0,) * 6
+    cur_is_nonzero = float(np.max(np.abs(cur))) > 0.1
+
+    evaluated: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    saw_inter_collision = False
+    saw_occluded = False
+    saw_low_parallax = False
+    saw_no_continuous = False
+
+    def _eval_batch(
+        distances: Sequence[float],
+        az_list: Sequence[float],
+        el_list: Sequence[float],
+        rolls: Sequence[float],
+        t_row: float,
+        *,
+        strict_prefilter: bool = True,
+    ) -> None:
+        nonlocal saw_inter_collision, saw_occluded, saw_low_parallax, saw_no_continuous
+        for dist_req in distances:
+            for el_deg in el_list:
+                el = math.radians(el_deg)
+                cos_el, sin_el = math.cos(el), math.sin(el)
+                for az_deg in az_list:
+                    az = math.radians(az_deg)
+                    offset = np.array(
+                        [cos_el * math.sin(az), -cos_el * math.cos(az), sin_el],
+                        dtype=np.float64,
+                    )
+                    cam_pos = target + dist_req * offset
+                    if float(cam_pos[2]) < kin.TABLE_Z + 0.05:
+                        continue
+                    if float(np.linalg.norm(cam_pos - base_pos)) > 0.80:
+                        continue
+                    # Fast pre-IK stereo parallax & other-arm sight-tube occlusion filter.
+                    v_pre = target - cam_pos
+                    pre_norm = float(np.linalg.norm(v_pre))
+                    if pre_norm < 1e-6:
+                        continue
+                    cos_pre = max(-1.0, min(1.0, float(np.dot(v_pre / pre_norm, u_ref))))
+                    pre_par = math.degrees(math.acos(cos_pre))
+                    pre_eff_par = min(pre_par, 180.0 - pre_par)
+                    if strict_prefilter and pre_eff_par < min_parallax_deg - 1.5:
+                        saw_low_parallax = True
+                        continue
+                    other_occ_pre = _other_arm_occludes(cam_pos, target, other_prims)
+                    if strict_prefilter and other_occ_pre:
+                        saw_occluded = True
+                        continue
+
+                    for roll_deg in rolls:
+                        goal = _aim_camera_tcp_goal(
+                            cam_pos,
+                            target,
+                            target_row=t_row,
+                            target_col=target_col,
+                            cam_roll_deg=roll_deg,
+                        )
+                        tcp_xyz = goal[:3, 3]
+                        if float(tcp_xyz[2]) < kin.TABLE_Z + 0.015:
+                            continue
+                        if float(np.linalg.norm(tcp_xyz - base_pos)) > 0.72:
+                            continue
+                        res = kin.solve(
+                            arm, goal, cur_tuple, pos_tol=0.004, rot_tol_deg=2.0, iterations=50
+                        )
+                        if not (res.ok and not res.collides):
+                            if not cur_is_nonzero:
+                                continue
+                            res2 = kin.solve(
+                                arm, goal, zero_seed, pos_tol=0.004, rot_tol_deg=2.0, iterations=50
+                            )
+                            if res2.ok and not res2.collides:
+                                res = res2
+                            else:
+                                continue
+
+                        q_sol = res.q
+                        fk_sol = kin.fk(arm, q_sol)
+                        ee_pose = [*fk_sol[:3, 3].tolist(), *kin.quat_wxyz(fk_sol[:3, :3])]
+                        view = wrist_view(ee_pose)
+                        r_arr, c_arr, d_arr = view.project(target)
+                        r_px, c_px, depth = float(r_arr), float(c_arr), float(d_arr)
+                        if not (math.isfinite(depth) and depth > 0.06):
+                            continue
+                        in_frame = bool(
+                            40.0 <= r_px <= IMAGE_SHAPE[0] - 40.0
+                            and 50.0 <= c_px <= IMAGE_SHAPE[1] - 50.0
+                        )
+                        if not in_frame:
+                            continue
+
+                        v_cand = target - np.asarray(view.pos, dtype=np.float64)
+                        cand_norm = float(np.linalg.norm(v_cand))
+                        if cand_norm < 1e-6:
+                            continue
+                        u_cand = v_cand / cand_norm
+                        cos_p = max(-1.0, min(1.0, float(np.dot(u_cand, u_ref))))
+                        parallax_deg = math.degrees(math.acos(cos_p))
+                        eff_parallax = min(parallax_deg, 180.0 - parallax_deg)
+                        parallax_ok = eff_parallax >= min_parallax_deg
+
+                        bad_inter, clear_m = _inter_check(q_sol)
+                        inter_collides = bool(bad_inter)
+                        occluded = _own_fingers_occlude(
+                            view, fk_sol, r_px, c_px, depth, arm_op
+                        ) or _other_arm_occludes(
+                            np.asarray(view.pos, dtype=np.float64), target, other_prims
+                        )
+
+                        cont_ok = True
+                        if continuous and parallax_ok and not inter_collides and not occluded:
+                            actual_goal = np.eye(4, dtype=np.float64)
+                            actual_goal[:3, :3] = fk_sol[:3, :3]
+                            actual_goal[:3, 3] = kin.tcp(fk_sol)
+                            ways, why = kin.line_path(
+                                arm, cur_tuple, actual_goal, pos_tol=0.004, rot_tol_deg=2.0
+                            )
+                            if why is not None:
+                                cont_ok = False
+                            elif check_other_arm and other_q is not None and callable(inter_fn):
+                                for wq in ways or [q_sol]:
+                                    w_bad, w_dist = _inter_check(wq)
+                                    if w_bad:
+                                        if not start_bad or w_dist < start_clear - 0.001:
+                                            cont_ok = False
+                                            inter_collides = True
+                                            clear_m = min(clear_m, w_dist)
+                                            break
+                                if cont_ok and start_bad and bad_inter and clear_m <= start_clear + 0.002:
+                                    cont_ok = False
+                                    inter_collides = True
+
+                        if inter_collides:
+                            saw_inter_collision = True
+                        if occluded:
+                            saw_occluded = True
+                        if not parallax_ok:
+                            saw_low_parallax = True
+                        if continuous and not cont_ok:
+                            saw_no_continuous = True
+
+                        ok = bool(parallax_ok and not inter_collides and not occluded and cont_ok)
+                        margins = tuple(
+                            float(min(qv - lo, hi - qv))
+                            for qv, (lo, hi) in zip(q_sol, kin.JOINT_LIMITS, strict=True)
+                        )
+                        min_margin = min(margins)
+                        q_arr = np.asarray(q_sol, dtype=np.float64)
+                        max_delta = float(np.max(np.abs(q_arr - cur)))
+                        weighted = float(np.sum(_VIEW_WEIGHTS * np.abs(q_arr - cur)))
+                        housing_pen = (
+                            float(housing_fn(arm, q_sol, other_q))
+                            if (check_other_arm and other_q is not None and callable(housing_fn))
+                            else 0.0
+                        )
+                        clear_term = min(max(clear_m, 0.0), 0.15) if math.isfinite(clear_m) else 0.15
+                        center_err = math.hypot(r_px - t_row, c_px - target_col)
+                        sin_p = math.sin(math.radians(parallax_deg))
+
+                        reason = None
+                        if not ok:
+                            if inter_collides:
+                                reason = "inter_arm_collision"
+                            elif occluded:
+                                reason = "occluded"
+                            elif not parallax_ok:
+                                reason = "insufficient_parallax"
+                            elif not cont_ok:
+                                reason = "no_continuous_path"
+
+                        score = (
+                            not ok,
+                            inter_collides,
+                            occluded,
+                            not parallax_ok,
+                            not cont_ok,
+                            min_margin < 0.25,
+                            (
+                                -2.5 * sin_p
+                                + 4.0 * abs(depth - distance_m)
+                                + 0.002 * center_err
+                                + 0.01 * abs(roll_deg)
+                                + 3.0 * housing_pen
+                                - 2.0 * clear_term
+                                + 0.15 * weighted
+                                - 0.3 * min(min_margin, 1.0)
+                            ),
+                        )
+                        tcp_sol = kin.tcp(fk_sol)
+                        evaluated.append(
+                            (
+                                score,
+                                {
+                                    "ok": ok,
+                                    "arm": arm,
+                                    "camera": f"cam_{arm}_wrist",
+                                    "tcp_xyz": (
+                                        float(tcp_sol[0]),
+                                        float(tcp_sol[1]),
+                                        float(tcp_sol[2]),
+                                    ),
+                                    "quat": kin.quat_wxyz(fk_sol[:3, :3]),
+                                    "joints": q_sol,
+                                    "pixel": (r_px, c_px),
+                                    "depth_m": depth,
+                                    "parallax_deg": parallax_deg,
+                                    "clearance_m": clear_m,
+                                    "occluded": occluded,
+                                    "min_margin_rad": min_margin,
+                                    "max_delta_rad": max_delta,
+                                    "reason": reason,
+                                },
+                            )
+                        )
+
+    _eval_batch((distance_m,), azimuths_core, elevations_core, (0.0,), primary_row)
+    has_good = any(item[1]["ok"] and item[1]["min_margin_rad"] >= 0.25 for item in evaluated)
+    if not has_good:
+        _eval_batch((distance_m,), azimuths_extra, elevations_core, (0.0,), primary_row)
+        _eval_batch((distance_m,), (*azimuths_core, *azimuths_extra), (70.0,), (0.0,), primary_row)
+        has_good = any(item[1]["ok"] and item[1]["min_margin_rad"] >= 0.25 for item in evaluated)
+    if not has_good:
+        alt_dists = tuple(
+            dict.fromkeys(
+                round(d, 4)
+                for d in (max(0.14, distance_m * 0.80), min(0.50, distance_m * 1.25))
+                if abs(d - distance_m) > 0.015
+            )
+        )
+        if alt_dists:
+            _eval_batch(alt_dists, (*azimuths_core, *azimuths_extra), elevations_all, (0.0,), primary_row)
+        if not any(item[1]["ok"] for item in evaluated):
+            _eval_batch(
+                (distance_m, *alt_dists[:1]),
+                azimuths_core,
+                elevations_core,
+                (-25.0, 25.0),
+                min(primary_row, 165.0),
+            )
+
+    if evaluated:
+        return min(evaluated, key=lambda item: item[0])[1]
+
+    reason = (
+        "inter_arm_collision"
+        if saw_inter_collision
+        else "occluded"
+        if saw_occluded
+        else "insufficient_parallax"
+        if saw_low_parallax
+        else "no_continuous_path"
+        if saw_no_continuous
+        else "unreachable"
+    )
+    return {
+        "ok": False,
+        "arm": arm,
+        "camera": f"cam_{arm}_wrist",
+        "tcp_xyz": None,
+        "quat": None,
+        "joints": (),
+        "pixel": None,
+        "depth_m": math.nan,
+        "parallax_deg": 0.0,
+        "clearance_m": math.inf,
+        "occluded": False,
+        "min_margin_rad": 0.0,
+        "max_delta_rad": math.inf,
+        "reason": reason,
+    }
+
+
+def plane_cloud(
+    view: View,
+    pixels_or_mask: Any,
+    z: float = kin.TABLE_Z,
+    *,
+    base_z: float | None = None,
+    grid_m: float | None = None,
+    robot_mask: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Unproject ``(N, 2)`` ``(row, col)`` pixels or an ``H x W`` bool mask onto ``world_z = z``.
+
+    With ``base_z < z`` on a 2D mask, upright-prism carving retains cells whose vertical column
+    ``[base_z, z]`` stays inside the silhouette (removing oblique side-wall stretch when standing
+    on ``base_z``, while falling back to the uncarved top plane for overhanging/elevated masks).
+    With ``grid_m > 0``, deduplicates onto physical ``grid_m`` cells (one vote per occupied cell).
+    """
+    z_f = float(z)
+    if isinstance(z, bool) or not math.isfinite(z_f):
+        raise ValueError(f"z must be a finite number, got {z!r}")
+    base_f: float | None = None
+    if base_z is not None:
+        if isinstance(base_z, bool) or not math.isfinite(float(base_z)):
+            raise ValueError(f"base_z must be a finite number, got {base_z!r}")
+        base_f = float(base_z)
+    grid_f: float | None = None
+    if grid_m is not None:
+        if isinstance(grid_m, bool) or not math.isfinite(float(grid_m)) or not (1e-4 <= float(grid_m) <= 0.1):
+            raise ValueError(f"grid_m must be in [0.0001, 0.1] m, got {grid_m!r}")
+        grid_f = float(grid_m)
+
+    raw = np.asarray(pixels_or_mask)
+    mask_arr: np.ndarray | None = None
+    if raw.dtype == np.bool_:
+        if raw.ndim != 2 or raw.shape != view.shape:
+            raise ValueError(
+                f"Boolean mask must have shape {view.shape}, got {raw.shape!r}"
+            )
+        mask_arr = raw.copy()
+        if not mask_arr.any():
+            raise ValueError("Empty mask has no foreground pixels")
+        if robot_mask is not None:
+            rm = np.asarray(robot_mask, dtype=bool)
+            if rm.shape == view.shape:
+                trimmed = mask_arr & ~rm
+                if int(trimmed.sum()) >= MIN_CELLS:
+                    mask_arr = trimmed
+        r_idx, c_idx = np.nonzero(mask_arr)
+        rows = r_idx.astype(np.float64)
+        cols = c_idx.astype(np.float64)
+        input_kind = "mask"
+    else:
+        if raw.size == 0 or np.issubdtype(raw.dtype, np.str_) or np.issubdtype(raw.dtype, np.bytes_):
+            raise ValueError("pixels_or_mask must be non-empty (N, 2) (row, col) pairs or HxW bool mask")
+        try:
+            pts = np.asarray(pixels_or_mask, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("pixels_or_mask must contain finite numbers") from exc
+        if pts.ndim != 2 or pts.shape[1] != 2 or pts.shape[0] < 1 or not np.isfinite(pts).all():
+            raise ValueError(
+                f"Pixel coordinates must have shape (N, 2) with finite (row, col) numbers, got {pts.shape!r}"
+            )
+        rows = pts[:, 0]
+        cols = pts[:, 1]
+        input_kind = "pixels"
+
+    raw_n = int(len(rows))
+    d = np.asarray(view.rays(rows, cols), dtype=np.float64)
+    norms = np.linalg.norm(d, axis=1)
+    safe_norms = np.where(norms > 1e-12, norms, 1.0)
+    u_z = np.where(norms > 1e-12, d[:, 2] / safe_norms, 0.0)
+    parallel = (norms <= 1e-12) | (np.abs(u_z) < 1e-8)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t_depth = np.where(~parallel, (z_f - float(view.pos[2])) / d[:, 2], -1.0)
+    behind = (~parallel) & ((~np.isfinite(t_depth)) | (t_depth <= 0.0))
+
+    if input_kind == "pixels":
+        if np.any(parallel):
+            idx = int(np.flatnonzero(parallel)[0])
+            raise ValueError(
+                f"Camera ray at ({rows[idx]:.1f}, {cols[idx]:.1f}) is nearly parallel to plane z={z_f:.4f}"
+            )
+        if np.any(behind):
+            idx = int(np.flatnonzero(behind)[0])
+            raise ValueError(
+                f"Plane z={z_f:.4f} lies behind camera along ray ({rows[idx]:.1f}, {cols[idx]:.1f})"
+            )
+        ok = np.ones(raw_n, dtype=bool)
+    else:
+        ok = (~parallel) & (~behind)
+        if not np.any(ok):
+            if np.all(parallel):
+                raise ValueError(f"Mask rays are nearly parallel to plane z={z_f:.4f}")
+            raise ValueError(f"Plane z={z_f:.4f} lies behind camera across mask")
+
+    xy = view.pos[:2] + d[ok, :2] * t_depth[ok, None]
+    prism_carved = False
+    if mask_arr is not None and base_f is not None and z_f > base_f + 0.002 and len(xy) >= MIN_CELLS:
+        sight_obj = Sight(view, mask_arr)
+        keep = np.ones(len(xy), dtype=bool)
+        for h_sample in (base_f, 0.5 * (base_f + z_f), z_f):
+            pts3 = np.c_[xy, np.full(len(xy), h_sample, dtype=np.float64)]
+            keep &= sight_obj.shows(pts3, EDGE_LEVEL)
+        if int(keep.sum()) >= max(MIN_CELLS, int(0.25 * len(xy))):
+            xy = xy[keep]
+            prism_carved = True
+
+    if grid_f is not None and len(xy) > 0:
+        ij = np.rint(xy / grid_f).astype(np.int64)
+        order = np.lexsort((ij[:, 1], ij[:, 0]))
+        ij_sorted = ij[order]
+        xy_sorted = xy[order]
+        _, inv, counts = np.unique(ij_sorted, axis=0, return_inverse=True, return_counts=True)
+        cx = np.bincount(inv, weights=xy_sorted[:, 0]) / counts
+        cy = np.bincount(inv, weights=xy_sorted[:, 1]) / counts
+        xy = np.c_[cx, cy]
+
+    return {
+        "xy": xy,
+        "z_plane": z_f,
+        "input_kind": input_kind,
+        "input_count": raw_n,
+        "count": int(len(xy)),
+        "prism_carved": prism_carved,
+    }
+
+
+def _batched_symmetric_chamfer(
+    s_pts: np.ndarray,
+    d_pts: np.ndarray,
+    angles_deg: np.ndarray,
+    offset_xy: np.ndarray | None = None,
+    chunk_size: int = 32,
+) -> np.ndarray:
+    """Symmetric mean-squared Chamfer loss for ``R(deg) @ s_pts + offset_xy`` vs ``d_pts``."""
+    losses = np.empty(len(angles_deg), dtype=np.float64)
+    off = np.zeros(2, dtype=np.float64) if offset_xy is None else np.asarray(offset_xy, dtype=np.float64)
+    for start in range(0, len(angles_deg), chunk_size):
+        ang = np.radians(angles_deg[start : start + chunk_size])
+        c, s = np.cos(ang), np.sin(ang)
+        rot = np.stack([np.stack([c, -s], axis=-1), np.stack([s, c], axis=-1)], axis=1)
+        transformed = np.einsum("ni,bji->bnj", s_pts, rot) + off[None, None, :]
+        diff = transformed[:, :, None, :] - d_pts[None, None, :, :]
+        dist2 = np.einsum("bnmi,bnmi->bnm", diff, diff)
+        losses[start : start + chunk_size] = dist2.min(axis=2).mean(axis=1) + dist2.min(axis=1).mean(axis=1)
+    return losses
+
+
+def match_planar_shapes(
+    src_xy: np.ndarray,
+    z_src: float,
+    *,
+    dst_xy: np.ndarray | None = None,
+    z_dst: float | None = None,
+    grid_m: float = 0.002,
+) -> dict[str, Any]:
+    """Compute 3D planar footprint geometry on ``src_xy`` and optional full-circle SE(2) registration to ``dst_xy``."""
+    src = np.asarray(src_xy, dtype=np.float64)
+    if src.ndim != 2 or src.shape[1] != 2 or len(src) < MIN_CELLS:
+        raise ValueError(f"Source shape requires at least {MIN_CELLS} 2D cells, got {len(src)}")
+    z_s = float(z_src)
+    z_d = z_s if z_dst is None else float(z_dst)
+    cell_pad = float(grid_m) if grid_m and grid_m > 0 else 0.002
+
+    center_xy = src.mean(axis=0)
+    centered = src - center_xy
+    cov = (centered.T @ centered) / max(len(src) - 1, 1)
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    u1 = eigvecs[:, 1].copy()
+    proj1 = centered @ u1
+    skew1 = float(np.mean(proj1**3))
+    if abs(skew1) > 1e-12:
+        if skew1 < 0.0:
+            u1 = -u1
+            proj1 = -proj1
+    elif u1[0] < -1e-9 or (abs(u1[0]) <= 1e-9 and u1[1] < 0.0):
+        u1 = -u1
+        proj1 = -proj1
+    u2 = np.array([-u1[1], u1[0]], dtype=np.float64)
+    proj2 = centered @ u2
+
+    heading_deg = ((math.degrees(math.atan2(float(u1[1]), float(u1[0]))) + 180.0) % 360.0) - 180.0
+    grasp_yaw = ((heading_deg + 180.0) % 180.0) - 90.0
+    length_m = float(np.percentile(proj1, 99.5) - np.percentile(proj1, 0.5) + cell_pad)
+    width_m = float(np.percentile(proj2, 99.5) - np.percentile(proj2, 0.5) + cell_pad)
+    anisotropy = float(math.sqrt(max(float(eigvals[1]), 0.0) / max(float(eigvals[0]), 1e-12)))
+
+    out: dict[str, Any] = {
+        "center_xyz": (float(center_xy[0]), float(center_xy[1]), z_s),
+        "heading_deg": float(heading_deg),
+        "grasp_yaw": float(grasp_yaw),
+        "length_m": max(length_m, cell_pad),
+        "width_m": max(width_m, cell_pad),
+        "anisotropy": anisotropy,
+        "count": int(len(src)),
+        "z_plane": z_s,
+        "matched": False,
+        "target_center_xyz": None,
+        "delta_xy_m": None,
+        "delta_yaw_deg": None,
+        "rms_error_m": None,
+    }
+    if dst_xy is None:
+        return out
+
+    dst = np.asarray(dst_xy, dtype=np.float64)
+    if dst.ndim != 2 or dst.shape[1] != 2 or len(dst) < MIN_CELLS:
+        raise ValueError(f"Destination shape requires at least {MIN_CELLS} 2D cells, got {len(dst)}")
+
+    dst_center = dst.mean(axis=0)
+    d0 = dst - dst_center
+    s_coarse = centered[:: max(1, len(centered) // 256)]
+    d_coarse = d0[:: max(1, len(d0) // 256)]
+    coarse_angles = np.arange(-180.0, 180.0, 3.0, dtype=np.float64)
+    coarse_losses = _batched_symmetric_chamfer(s_coarse, d_coarse, coarse_angles)
+
+    order = np.argsort(coarse_losses)
+    seeds_deg: list[float] = []
+    for idx in order:
+        cand = float(coarse_angles[int(idx)])
+        if all(abs(((cand - prev + 180.0) % 360.0) - 180.0) >= 15.0 for prev in seeds_deg):
+            seeds_deg.append(cand)
+            if len(seeds_deg) >= 3:
+                break
+
+    s_fine = centered[:: max(1, len(centered) // 512)]
+    d_fine = d0[:: max(1, len(d0) // 512)]
+    best_overall: tuple[float, float, np.ndarray] | None = None
+    for seed_deg in seeds_deg:
+        cur_deg = seed_deg
+        t_off = np.zeros(2, dtype=np.float64)
+        cur_loss = math.inf
+        for _ in range(3):
+            fine_angles = cur_deg + np.arange(-3.2, 3.25, 0.1, dtype=np.float64)
+            fine_losses = _batched_symmetric_chamfer(s_fine, d_fine, fine_angles, offset_xy=t_off, chunk_size=33)
+            best_i = int(np.argmin(fine_losses))
+            cur_loss = float(fine_losses[best_i])
+            cur_deg = float(fine_angles[best_i])
+            rad = math.radians(cur_deg)
+            c_r, s_r = math.cos(rad), math.sin(rad)
+            rot = np.array([[c_r, -s_r], [s_r, c_r]], dtype=np.float64)
+            st = s_fine @ rot.T + t_off
+            diff = st[:, None, :] - d_fine[None, :, :]
+            dist2 = np.einsum("nmi,nmi->nm", diff, diff)
+            r_s2d = d_fine[dist2.argmin(axis=1)] - st
+            r_d2s = d_fine - st[dist2.argmin(axis=0)]
+            t_off = t_off + 0.5 * (r_s2d.mean(axis=0) + r_d2s.mean(axis=0))
+        final_loss = float(_batched_symmetric_chamfer(s_fine, d_fine, np.array([cur_deg]), offset_xy=t_off)[0])
+        if best_overall is None or final_loss < best_overall[0]:
+            best_overall = (final_loss, cur_deg, t_off)
+
+    assert best_overall is not None
+    best_loss, best_deg, best_off = best_overall
+    delta_yaw = ((best_deg + 180.0) % 360.0) - 180.0
+    mapped_center = dst_center + best_off
+    delta_xy = mapped_center - center_xy
+    out.update(
+        matched=True,
+        target_center_xyz=(float(mapped_center[0]), float(mapped_center[1]), z_d),
+        delta_xy_m=(float(delta_xy[0]), float(delta_xy[1])),
+        delta_yaw_deg=float(delta_yaw),
+        rms_error_m=float(math.sqrt(max(0.0, 0.5 * best_loss))),
+    )
+    return out
+
+
 __all__ = [
     "HEAD_FOCAL_PX",
     "HEAD_POSITION",
@@ -1044,8 +1781,11 @@ __all__ = [
     "View",
     "head_view",
     "largest_part",
+    "match_planar_shapes",
     "measure",
+    "plane_cloud",
     "robot_pixels",
     "seeds",
+    "solve_view_pose",
     "wrist_view",
 ]

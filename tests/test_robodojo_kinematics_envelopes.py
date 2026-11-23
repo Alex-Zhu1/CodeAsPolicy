@@ -708,4 +708,249 @@ def test_robodojo_home_pose_and_show_all(tmp_path):
     assert robo._take_show_requests() == ["cam_head", "cam_left_wrist", "cam_right_wrist"]
 
 
+@pytest.mark.parametrize(
+    ("arm", "target_xyz"),
+    [
+        ("right", (0.00, -0.05, 0.84)),
+        ("right", (-0.08, -0.08, 0.86)),
+        ("right", (0.12, -0.02, 0.82)),
+        ("left", (0.00, -0.05, 0.84)),
+        ("left", (0.08, -0.08, 0.86)),
+        ("left", (-0.12, -0.02, 0.82)),
+    ],
+)
+def test_view_pose_finds_reachable_unoccluded_stereo_vantage_for_both_arms(
+    tmp_path, arm: str, target_xyz: tuple[float, float, float]
+):
+    from codeaspolicy.hosts import robodojo_sight as sight
+    from codeaspolicy.robodojo import ViewSolution
+
+    env = TimedEnvironment()
+    _, robo, _ = station(tmp_path, env)
+    other_arm = "left" if arm == "right" else "right"
+
+    t0 = time.perf_counter()
+    vp = robo.view_pose(target_xyz, arm=arm, distance_m=0.24, min_parallax_deg=25.0)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert isinstance(vp, ViewSolution)
+    assert vp.ok is True, f"view_pose failed for {arm} @ {target_xyz}: {vp}"
+    assert vp.arm == arm and vp.camera == f"cam_{arm}_wrist"
+    assert vp.pose is not None and len(vp.joints) == 6
+    assert vp.pixel is not None
+    assert vp.reason is None and vp.occluded is False
+    assert 25.0 <= vp.parallax_deg <= 155.0
+    assert vp.clearance_m >= 0.010
+    assert elapsed_ms < 500.0, f"view_pose too slow: {elapsed_ms:.1f} ms"
+
+    # Returned TCP pose matches FK exactly and passes robo.ik cleanly.
+    fk_sol = kin.fk(arm, vp.joints)
+    assert np.allclose(kin.tcp(fk_sol), vp.pose.xyz, atol=1e-6)
+    assert kin.clearance_violations(arm, vp.joints) == []
+    ik_check = robo.ik(arm, vp.pose, seed=vp.joints)
+    assert ik_check.ok is True and ik_check.collides is False
+
+    # Re-project target through actual wrist camera and verify exact pixel, framing, and parallax.
+    ee_pose = [*fk_sol[:3, 3].tolist(), *kin.quat_wxyz(fk_sol[:3, :3])]
+    view = sight.wrist_view(ee_pose)
+    r, c, d = view.project(np.asarray(target_xyz, dtype=np.float64))
+    assert float(r) == pytest.approx(vp.pixel[0], abs=0.25)
+    assert float(c) == pytest.approx(vp.pixel[1], abs=0.25)
+    assert float(d) == pytest.approx(vp.depth_m, abs=1e-4)
+    assert 40.0 <= float(r) <= 440.0 and 50.0 <= float(c) <= 590.0
+
+    # Verify full-frame robot_pixels mask is clear around target pixel (own fingers + other arm).
+    state_dict = {
+        f"{arm}_arm_joint_state": list(vp.joints),
+        f"{arm}_ee_pose": ee_pose,
+        f"{arm}_ee_joint_state": [env.grips[arm]],
+        f"{other_arm}_arm_joint_state": list(env.joints[other_arm]),
+        f"{other_arm}_ee_joint_state": [env.grips[other_arm]],
+    }
+    rob_mask = sight.robot_pixels(view, state_dict, own=arm)
+    ri, ci = int(round(float(r))), int(round(float(c)))
+    patch = rob_mask[max(0, ri - 8) : ri + 9, max(0, ci - 8) : ci + 9]
+    assert not np.any(patch), f"target pixel ({ri}, {ci}) occluded in robot_pixels"
+
+
+def test_view_pose_avoids_closed_finger_and_other_arm_occlusion(tmp_path):
+    from codeaspolicy.hosts import robodojo_sight as sight
+
+    env = TimedEnvironment()
+    _, robo, _ = station(tmp_path, env)
+
+    # 1. Even with a completely CLOSED gripper (opening=0.0), target stays above closed fingertips.
+    target = (0.02, -0.05, 0.85)
+    vp_closed = robo.view_pose(
+        target,
+        arm="right",
+        seed=env.joints["right"],
+        other_joints=env.joints["left"],
+        opening=0.0,
+        other_opening=0.2,
+    )
+    assert vp_closed.ok is True and vp_closed.occluded is False and vp_closed.pixel is not None
+    fk_r = kin.fk("right", vp_closed.joints)
+    ee_r = [*fk_r[:3, 3].tolist(), *kin.quat_wxyz(fk_r[:3, :3])]
+    view_r = sight.wrist_view(ee_r)
+    rob_mask = sight.robot_pixels(
+        view_r,
+        {
+            "right_arm_joint_state": list(vp_closed.joints),
+            "right_ee_pose": ee_r,
+            "right_ee_joint_state": [0.0],
+            "left_arm_joint_state": list(env.joints["left"]),
+            "left_ee_joint_state": [0.2],
+        },
+        own="right",
+    )
+    ri, ci = int(round(vp_closed.pixel[0])), int(round(vp_closed.pixel[1]))
+    assert not np.any(rob_mask[max(0, ri - 8) : ri + 9, max(0, ci - 8) : ci + 9])
+
+    # 2. Left arm holding a feature at target: right arm finds an unobstructed, collision-free vantage.
+    q_left_hold = _solve_pose("left", (-0.04, -0.10, 0.88), 90.0, 90.0, 0.0)
+    held_feature = (-0.04, -0.10, 0.84)
+    vp_handoff = robo.view_pose(
+        held_feature,
+        arm="right",
+        seed=env.joints["right"],
+        other_joints=q_left_hold,
+        opening=0.5,
+        other_opening=0.1,
+    )
+    assert vp_handoff.ok is True and vp_handoff.occluded is False
+    assert vp_handoff.clearance_m >= 0.010
+    assert kin.inter_arm_violations(
+        q_left_hold, vp_handoff.joints, left_opening=0.1, right_opening=0.5
+    ) == []
+    assert vp_handoff.parallax_deg >= 25.0
+
+
+def test_topology4_transport_parallel_active_stereo_view_and_triangulation(tmp_path):
+    env = TimedEnvironment()
+    env, robo, _ = station(tmp_path, env)
+
+    # Plan left arm carry pose and right arm stereo vantage against left's planned joints.
+    carry_pose = robo.pose_from_axes(
+        (-0.08, -0.12, 0.89), point_dir=(0.0, 0.0, -1.0), close_dir=(1.0, 0.0, 0.0)
+    )
+    sol_l = robo.ik("left", carry_pose, jaw_symmetry=True, check_other_arm=False)
+    assert sol_l.ok
+
+    target_feature = (-0.08, -0.12, 0.84)
+    vp = robo.view_pose(
+        target_feature,
+        arm="right",
+        other_joints=sol_l.joints,
+        other_opening=0.15,
+        distance_m=0.24,
+        min_parallax_deg=25.0,
+    )
+    assert vp.ok is True and vp.pose is not None and vp.pixel is not None
+
+    # Joint preflight passes and ONE execute_motion moves both arms in parallel.
+    dual = robo.ik_both(left=sol_l.pose, right=vp.pose, jaw_symmetry=False, left_opening=0.15)
+    assert dual.ok is True and not dual.collides
+
+    moved = robo.execute_motion(
+        "topo4_carry_and_view",
+        left=sol_l.pose,
+        right=vp.pose,
+        holding={"left": "keep", "right": "empty"},
+    )
+    assert moved["reached"], moved
+
+    # After moving, projecting target_feature into cam_right_wrist lands right at vp.pixel
+    # and triangulates accurately with cam_head.
+    snap = robo.snapshot()
+    px_head = robo.project_point(target_feature, "cam_head", observation_id=snap["observation_id"])
+    px_right = robo.project_point(
+        target_feature, "cam_right_wrist", observation_id=snap["observation_id"]
+    )
+    assert px_head is not None and px_right is not None and px_right.in_bounds
+    assert abs(px_right.row - vp.pixel[0]) < 15.0
+    assert abs(px_right.col - vp.pixel[1]) < 15.0
+    tri = robo.triangulate(
+        "cam_head",
+        (px_head.row, px_head.col),
+        "cam_right_wrist",
+        (px_right.row, px_right.col),
+        observation_id=snap["observation_id"],
+    )
+    assert np.allclose(tri.xyz, target_feature, atol=1e-4)
+
+
+def test_view_pose_cross_wrist_reference_continuous_offline_and_validation(monkeypatch, tmp_path):
+    env = TimedEnvironment()
+    _, robo, _ = station(tmp_path, env)
+
+    # 1. Offline zero-RPC call with explicit seeds and openings + cross-wrist reference camera.
+    called = []
+    orig_latest = robo._latest_state
+    monkeypatch.setattr(robo, "_latest_state", lambda: (called.append(1), orig_latest())[1])
+
+    q_left = _solve_pose("left", (-0.16, -0.10, 0.90), 55.0, -35.0, 0.0)
+    vp_cross = robo.view_pose(
+        (0.0, -0.02, 0.84),
+        arm="right",
+        reference_camera="cam_left_wrist",
+        seed=(0.0,) * 6,
+        other_joints=q_left,
+        opening=0.8,
+        other_opening=0.8,
+        min_parallax_deg=25.0,
+    )
+    assert called == []
+    assert vp_cross.ok is True and vp_cross.parallax_deg >= 25.0
+
+    # 2. continuous=True verifies straight-line reachability from current joints.
+    vp_cont = robo.view_pose(
+        (0.02, -0.05, 0.84),
+        arm="right",
+        seed=(0.0,) * 6,
+        other_joints=(0.0,) * 6,
+        opening=1.0,
+        other_opening=1.0,
+        continuous=True,
+    )
+    assert vp_cont.ok is True and vp_cont.pose is not None
+
+    # 3. Unreachable targets (including straight ahead of cam_head) return reason="unreachable",
+    #    and impossible parallax on a reachable target returns reason="insufficient_parallax".
+    for far_pt in ((2.5, 2.5, 0.85), (0.0, 2.5, 0.85)):
+        vp_far = robo.view_pose(
+            far_pt,
+            arm="right",
+            seed=(0.0,) * 6,
+            other_joints=(0.0,) * 6,
+            opening=1.0,
+            other_opening=1.0,
+        )
+        assert vp_far.ok is False and vp_far.pose is None and vp_far.reason == "unreachable"
+
+    vp_tight_par = robo.view_pose(
+        (0.0, -0.05, 0.84),
+        arm="right",
+        min_parallax_deg=84.0,
+        seed=(0.0,) * 6,
+        other_joints=(0.0,) * 6,
+        opening=1.0,
+        other_opening=1.0,
+    )
+    assert vp_tight_par.ok is False and vp_tight_par.reason == "insufficient_parallax"
+
+    # 4. Strict argument validation.
+    with pytest.raises(ValueError, match="differ"):
+        robo.view_pose((0.0, 0.0, 0.85), arm="right", reference_camera="cam_right_wrist")
+    with pytest.raises(ValueError, match="distance_m"):
+        robo.view_pose((0.0, 0.0, 0.85), arm="right", distance_m=0.05)
+    with pytest.raises(ValueError, match="min_parallax_deg"):
+        robo.view_pose((0.0, 0.0, 0.85), arm="right", min_parallax_deg=90.0)
+    with pytest.raises(ValueError):
+        robo.view_pose((0.0, 0.0, 0.85), arm="right", distance_m=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        robo.view_pose((0.0, 0.0, 0.85), arm="right", continuous=1)  # type: ignore[arg-type]
+
+
+
 

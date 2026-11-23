@@ -45,8 +45,12 @@ def test_hosts_preserve_native_instruction_and_full_startup_capabilities(tmp_pat
         f'{initial["right_ee_joint_state"][0]:.2f} ')
     caps = card.facts["motion capabilities at episode start"]
     assert caps == robo.motion_capabilities()
-    assert caps["frames"] == ["world"] and caps["collision_checks"] == ["sampled_arm_table"]
-    assert caps["inter_arm_clearance"] is False and caps["force_control"] is False
+    assert caps["frames"] == ["world"] and caps["collision_checks"] == [
+        "sampled_arm_table",
+        "sampled_inter_arm_envelope",
+    ]
+    assert caps["inter_arm_clearance"] is True and caps["force_control"] is False
+    assert caps["object_collision"] is False
     assert TaskCard.from_json(tmp_path / "card.json") == card
     provenance = card.provenance
     observation = host.state.records[0]["observation"]
@@ -80,7 +84,8 @@ def test_hosts_preserve_native_instruction_and_full_startup_capabilities(tmp_pat
     assert "robo.motion_profile(" not in prompt
     assert text not in prompt and "# Execution plan" in prompt
     compact = card.render(compact=True)
-    assert "force_control=no" in compact and "inter-arm clearance=no" in compact
+    assert "force_control=no" in compact and "inter-arm clearance=yes" in compact
+    assert "object collision=no" in compact
     assert "reported aligned" in compact and "simulation time" in compact
     assert provenance["instruction_sha256"] not in compact
     assert "trajectory_clock" not in compact

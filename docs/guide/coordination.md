@@ -573,10 +573,12 @@ primitive calls. Calling `move_both` again does not reset the episode counter.
 Planner-specific retry/phase allocations belong to the generated program and must
 be preserved across cells; `DualMove.remaining_steps` is only this call's allowance.
 
-The current host checks sampled arm/table geometry, IK, joint/TCP step limits and
-requested relative transforms. It does not check full arm-arm, self, held-object
-or obstacle collision volumes. `require_inter_arm_clearance=True` returns a
-rejection before motion. Nominal Cartesian spacing permits 1 mm / 0.5 degree IK
+The current host checks sampled arm/table geometry, sampled 3D inter-arm
+envelope clearance (fingers, crossbar, wrist-camera housing, forearms), IK,
+joint/TCP step limits and requested relative transforms. It does not check
+held-object or scene-obstacle collision volumes. `require_inter_arm_clearance=True`
+enforces inter-arm envelope clearance (rejecting if the backend lacks inter-arm
+collision geometry or if the planned path violates clearance). Nominal Cartesian spacing permits 1 mm / 0.5 degree IK
 interpolation error; it is not a speed setting or continuous collision guarantee.
 An interrupted sequence stops sending further commands and retains the last
 native gripper commands. An unresponsive native RPC still needs the existing

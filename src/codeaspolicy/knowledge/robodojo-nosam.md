@@ -20,7 +20,7 @@
 - Localise with the visual-geometry workflow:
   1. **Verify pixels visually**: overlay candidate `(row, col)` points with `display(robo.crop_grid(camera, box=(r0, c0, r1, c1), points=[(r, c)], step_px=20, scale=3))`; never trust blind colour/contour thresholds alone.
   2. **Prefer two-view `triangulate` for 3D**: for unknown heights, elevated rims, or held features, observe the same feature in two views (e.g. `cam_head` + wrist camera) and call `robo.triangulate(cam1, rc1, cam2, rc2, observation_id=obs_id)` (`miss_m < 0.005` m typical; verify via `project_point`).
-  3. **Use `ray_at_z` only on known planes**: pass the true surface height `z = z_support + h` (e.g. `0.765` m for tabletop contact points, `z_support + h` for top-face pixels of height `h` to avoid oblique ray parallax).
+  3. **Use `ray_at_z` / `rays_at_z` / `match_shapes` on known planes**: pass the true surface height `z = z_support + h` (e.g. `0.765` m for tabletop contact points, `z_support + h` for top-face pixels of height `h` to avoid oblique ray parallax); unproject masks in one call via `rays_at_z(..., grid_m=0.002)` and register asymmetric planar footprints in 3D via `match_shapes`.
   4. **Track holds**: seed `observe_object(ref, landmarks=...)` and verify with `observe_hold(ref, arm=...)`. Move obstructing arms aside and re-observe after every contact.
 
 ## Judging progress

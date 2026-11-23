@@ -15,9 +15,8 @@
 - In dynamic scenes or tasks with a benchmark-driven third arm, keep both arms at their starting poses and call `robo.wait(steps=..., until_scene_still=True, still_steps=12)` while watching `cam_head` until the third arm both finishes acting and fully retracts to rest; always reserve `>= 25–30` native steps for final `robo.home("both", open_gripper=True)` cleanup.
 
 ## The VLA
-- `pi0_pick(prompt=None, arm, max_chunks)` runs the frozen Pi0.5 whole-task policy closed loop on all three cameras and both arms (it picks the arm itself; `arm` is a label). Each chunk costs up to 50 native actions.
-- `Pick.success` is a provisional lift heuristic that errs both ways: inspect `Pick.left` / `Pick.right` and the wrist view to verify the intended object is held. With `prompt=None` it uses `robo.task`; overrides must distinguish the target and contain no `<...>` markers.
-- When Pi0.5 drifts or repeats a failing motion, switch to geometric Coarse + Delta primitives to complete the step or finish the task.
+- `pi0_pick(prompt=None, arm, max_chunks)` runs frozen Pi0.5 closed-loop on all 3 views and both arms (`arm` is a label; up to 50 native actions/chunk).
+- `Pick.success` is a heuristic: verify `Pick.left`/`Pick.right` and wrist views (`prompt=None` uses `robo.task`; no `<...>` markers). Switch to Coarse + Delta if Pi0.5 drifts.
 
 ## Perception
 - Take `view = robo.snapshot()` (or `refresh=True`) and pass `step=view['step']` to `image` and `observation_id=view['observation_id']` to `locate`, `segment`, `back_project`, `crop_grid`, `ray_at_z`, `triangulate`, and `camera_meta` so images, depth, and calibration match one capture. Always check `robo.require_current(result)` before acting on coordinates; motion invalidates currentness.

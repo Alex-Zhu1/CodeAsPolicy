@@ -51,7 +51,7 @@ from .generate import codex_catalog_flags, provider_overrides
 from .hosts.common import RESULT_SCHEMA, RpentBackend, resolve_rpent_root, stop_all
 from .interaction_trace import InteractionTrace
 from .openai_runtime import _normalize_reasoning_effort, run_openai_agent
-from .prompt import api_reference, knowledge_text
+from .prompt import KNOWLEDGE_VARIANTS, api_reference, knowledge_text
 from .robots import ROBOTS, RobotAdapter, get_adapter
 from .sandbox import DESCRIPTION as SANDBOX_DESCRIPTION
 from .stuck_recovery import (
@@ -209,6 +209,7 @@ def build_prompt(
     stuck_recovery: StuckRecoveryConfig | None = None,
     code_limits: ExecutionLimits | None = None,
     supervision_instructions: str | None = None,
+    knowledge_variant: str | None = None,
 ) -> str:
     """The code arm's prompt: contract, API reference, knowledge, task card.
 
@@ -239,7 +240,7 @@ def build_prompt(
         [
             contract.rstrip(),
             "# API reference (the `robo` object)\n\n" + reference,
-            knowledge_text(adapter.knowledge, primitives=primitives).strip(),
+            knowledge_text(adapter.knowledge, primitives=primitives, variant=knowledge_variant).strip(),
             card.render(compact=True),
             PLAN_PROMPT.strip(),
         ]
@@ -563,6 +564,7 @@ def play_episode(
     stuck_recovery: StuckRecoveryConfig | None = None,
     code_limits: ExecutionLimits | None = None,
     task_acceptance: dict[str, Any] | str | Path | None = None,
+    knowledge_variant: str = play_defaults.KNOWLEDGE_VARIANT,
 ) -> dict[str, Any]:
     """Run one episode of ``arm`` on ``cell`` and write ``result.json``.
 
@@ -609,6 +611,8 @@ def play_episode(
         raise ValueError(f"runtime must be one of {RUNTIMES}")
     if primitives not in PRIMITIVE_SETS:
         raise ValueError(f"primitives must be one of {PRIMITIVE_SETS}")
+    if knowledge_variant not in KNOWLEDGE_VARIANTS:
+        raise ValueError(f"knowledge_variant must be one of {KNOWLEDGE_VARIANTS}")
     acceptance_source = (
         task_acceptance if task_acceptance is not None else getattr(cell, "acceptance", None)
     )
@@ -691,6 +695,7 @@ def play_episode(
             "python": sys.executable,
             "cuda_device": cell.cuda_device,
             "primitive_set": primitives,
+            "knowledge_variant": knowledge_variant,
         },
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "notes": [],
@@ -797,6 +802,7 @@ def play_episode(
             stuck_recovery=stuck_recovery,
             code_limits=code_limits,
             supervision_instructions=supervision_instructions,
+            knowledge_variant=knowledge_variant,
         )
         (out_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
         result["prompt"] = {
@@ -1239,6 +1245,15 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--knowledge-variant",
+        choices=KNOWLEDGE_VARIANTS,
+        default=setting("KNOWLEDGE_VARIANT", play_defaults.KNOWLEDGE_VARIANT),
+        help=(
+            "operating-knowledge edition for RoboDojo intent prompts: "
+            "fat (default, full manipulation strategy) or compact (lean 44k-budget edition)"
+        ),
+    )
+    parser.add_argument(
         "--task-acceptance",
         default=setting("TASK_ACCEPTANCE", None),
         help="JSON file with public task-acceptance requirements or a task catalog",
@@ -1273,6 +1288,7 @@ def main(argv: list[str] | None = None) -> int:
         stuck_recovery=stuck_recovery_config(args),
         code_limits=execution_limits(args),
         task_acceptance=args.task_acceptance,
+        knowledge_variant=args.knowledge_variant,
     )
     print(
         json.dumps(

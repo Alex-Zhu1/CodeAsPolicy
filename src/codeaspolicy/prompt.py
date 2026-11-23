@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import textwrap
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from importlib import resources
@@ -346,16 +347,31 @@ def knowledge_stem(name: str, primitives: str = "full") -> str:
     return f"{name}-novla"
 
 
+KNOWLEDGE_VARIANTS: tuple[str, ...] = ("fat", "compact")
+
+
 def knowledge_text(name: str = "libero", primitives: str = "full", *,
-                   intent_only: bool | None = None) -> str:
+                   intent_only: bool | None = None,
+                   variant: str | None = None) -> str:
     """Return the packaged operating-knowledge markdown for a backend.
 
     ``primitives="no-vla"`` reads ``knowledge/<name>-novla.md``: the same
     document with the sections and sentences about the VLA removed.
     RoboDojo defaults to the shared operation protocol; ``intent_only=False``
-    explicitly includes legacy controller guidance.
+    explicitly includes legacy controller guidance. ``variant`` selects
+    ``"fat"`` (default, full manipulation strategy) or ``"compact"`` (lean
+    44k-budget edition), falling back to ``$CODEASPOLICY_KNOWLEDGE_VARIANT``.
     """
 
+    eff_variant = (
+        variant
+        if variant is not None
+        else (os.environ.get("CODEASPOLICY_KNOWLEDGE_VARIANT") or "").strip() or "fat"
+    )
+    if eff_variant not in KNOWLEDGE_VARIANTS:
+        raise ValueError(
+            f"knowledge variant must be one of {KNOWLEDGE_VARIANTS}, got {eff_variant!r}"
+        )
     if name == "robodojo_xpl":
         name = "robodojo"
     stem = knowledge_stem(name, primitives)
@@ -365,7 +381,12 @@ def knowledge_text(name: str = "libero", primitives: str = "full", *,
         # Share sensing/acceptance facts with the adapter-specific knowledge;
         # legacy controller tuning instructions do not enter the policy prompt.
         sections = {part.split("\n", 1)[0]: "## " + part for part in text.split("\n## ")[1:]}
-        motion = package.joinpath("knowledge/robodojo-intent.md").read_text(encoding="utf-8")
+        intent_file = (
+            "knowledge/robodojo-intent-fat.md"
+            if eff_variant == "fat" and package.joinpath("knowledge/robodojo-intent-fat.md").is_file()
+            else "knowledge/robodojo-intent.md"
+        )
+        motion = package.joinpath(intent_file).read_text(encoding="utf-8")
         return "\n\n".join([motion.rstrip()] + [sections[key].rstrip() for key in (
             "The VLA", "Perception",
             "Judging progress", "Safety and recovery",
@@ -711,6 +732,7 @@ def render_prompt(
     robot_cls: type | None = None,
     primitives: str = "full",
     delta_vla: bool | None = None,
+    knowledge_variant: str | None = None,
 ) -> PromptBundle:
     """Assemble the generation prompt for one cell (or a cell-less preview).
 
@@ -747,7 +769,7 @@ def render_prompt(
     know = (
         knowledge
         if knowledge is not None
-        else knowledge_text(adapter.knowledge, primitives=primitives)
+        else knowledge_text(adapter.knowledge, primitives=primitives, variant=knowledge_variant)
     )
     system = "\n\n".join(
         [
@@ -767,6 +789,7 @@ def render_prompt(
 
 __all__ = [
     "CONTRACT",
+    "KNOWLEDGE_VARIANTS",
     "PromptBundle",
     "TaskCard",
     "api_reference",

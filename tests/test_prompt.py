@@ -64,16 +64,18 @@ def test_signatures_render_defaults_and_keyword_markers():
     assert "robo.pi0_pick(\n    prompt: str,\n    *,\n    max_chunks: int = 24," in text
 
 
+@pytest.mark.parametrize("variant", ["compact", "fat"])
 @pytest.mark.parametrize("robot", ["robodojo", "robodojo_xpl_rgb"])
 @pytest.mark.parametrize("primitives", ["full", "no-vla", "no-sam"])
 def test_robodojo_prompts_stay_within_52kb_budget_and_have_no_duplicates_or_recipes(
-    monkeypatch, robot, primitives
+    monkeypatch, variant, robot, primitives
 ):
     from codeaspolicy.play import build_prompt
     from codeaspolicy.robots import get_adapter
 
     monkeypatch.delenv("CODEASPOLICY_DELTA_MODEL", raising=False)
     monkeypatch.delenv("CODEASPOLICY_DELTA_BASE_URL", raising=False)
+    monkeypatch.delenv("CODEASPOLICY_KNOWLEDGE_VARIANT", raising=False)
 
     card = TaskCard(
         suite="arx_x5",
@@ -85,15 +87,22 @@ def test_robodojo_prompts_stay_within_52kb_budget_and_have_no_duplicates_or_reci
     )
     cls = get_adapter(robot).robot_cls
     cells_prompt = build_prompt(
-        "cells", card, budget_s=900, max_programs=None, primitives=primitives
+        "cells",
+        card,
+        budget_s=900,
+        max_programs=None,
+        primitives=primitives,
+        knowledge_variant=variant,
     )
-    sys_prompt = render_prompt(card, primitives=primitives).system
+    sys_prompt = render_prompt(card, primitives=primitives, knowledge_variant=variant).system
     ref = api_reference(cls, primitives=primitives)
-    know = knowledge_text(robot, primitives=primitives)
+    know = knowledge_text(robot, primitives=primitives, variant=variant)
 
-    assert len(cells_prompt) <= 44_000, f"{robot}/{primitives} cells={len(cells_prompt)}"
-    assert len(sys_prompt) <= 44_000, f"{robot}/{primitives} sys={len(sys_prompt)}"
-    assert len(know) <= 20_000, f"{robot}/{primitives} knowledge={len(know)}"
+    prompt_cap = 44_000 if variant == "compact" else 52_000
+    know_cap = 20_000 if variant == "compact" else 24_000
+    assert len(cells_prompt) <= prompt_cap, f"{robot}/{primitives}/{variant} cells={len(cells_prompt)}"
+    assert len(sys_prompt) <= prompt_cap, f"{robot}/{primitives}/{variant} sys={len(sys_prompt)}"
+    assert len(know) <= know_cap, f"{robot}/{primitives}/{variant} knowledge={len(know)}"
     if primitives == "no-sam":
         assert len(ref) <= 28_000, f"{robot}/no-sam api={len(ref)}"
 
@@ -103,7 +112,7 @@ def test_robodojo_prompts_stay_within_52kb_budget_and_have_no_duplicates_or_reci
 
     for doc in (cells_prompt, sys_prompt, ref, know):
         for forbidden in SINGLE_CASE_FORBIDDEN:
-            assert forbidden not in doc.lower(), f"{forbidden!r} leaked into {robot}/{primitives}"
+            assert forbidden not in doc.lower(), f"{forbidden!r} leaked into {robot}/{primitives}/{variant}"
 
 
 @pytest.mark.parametrize("robot", ["robodojo", "robodojo_xpl", "robodojo_xpl_rgb"])
@@ -701,6 +710,7 @@ def test_no_sam_prompt_exposes_geometry_without_sam3_and_keeps_core_knowledge(mo
     "filename",
     [
         "robodojo-intent.md",
+        "robodojo-intent-fat.md",
         "robodojo.md",
         "robodojo-novla.md",
         "robodojo-nosam.md",
@@ -715,18 +725,20 @@ def test_all_robodojo_knowledge_files_are_lean_deduplicated_and_task_agnostic(fi
     doc = resources.files("codeaspolicy").joinpath(f"knowledge/{filename}").read_text(
         encoding="utf-8"
     )
-    assert len(doc) <= 10_000, f"{filename} unexpectedly large: {len(doc)}"
+    max_len = 16_000 if filename == "robodojo-intent-fat.md" else 10_000
+    assert len(doc) <= max_len, f"{filename} unexpectedly large: {len(doc)}"
     assert _duplicate_paragraphs(doc) == []
     for marker in ("tcp_pos", "GRIP_ZERO_M", "place-and-regrasp", "object_bottom_z"):
         assert marker in doc, f"{filename} missing {marker!r}"
     for forbidden in SINGLE_CASE_FORBIDDEN:
         assert forbidden not in doc.lower(), f"{filename} contains single-case token {forbidden!r}"
-    if filename.endswith("-nosam.md") or filename == "robodojo-intent.md":
+    if filename.endswith("-nosam.md") or filename in ("robodojo-intent.md", "robodojo-intent-fat.md"):
         assert not re.search(r"pi0|lingbot|rldx|vla|sam3", doc, re.IGNORECASE)
         assert not re.search(r"\brobo\.(locate|segment|back_project)\b", doc)
 
 
-def test_bimanual_guidance_markers_in_robodojo_intent_and_prompt():
+@pytest.mark.parametrize("variant", ["compact", "fat"])
+def test_bimanual_guidance_markers_in_robodojo_intent_and_prompt(variant):
     from codeaspolicy.play import build_prompt
 
     card = TaskCard(
@@ -737,7 +749,14 @@ def test_bimanual_guidance_markers_in_robodojo_intent_and_prompt():
         object_names=[],
         robot="robodojo_xpl_rgb",
     )
-    prompt_text = build_prompt("cells", card, budget_s=900, max_programs=None, primitives="no-sam")
+    prompt_text = build_prompt(
+        "cells",
+        card,
+        budget_s=900,
+        max_programs=None,
+        primitives="no-sam",
+        knowledge_variant=variant,
+    )
     for marker in (
         'robo.show("all")',
         "robo.ik_both(",
@@ -752,7 +771,52 @@ def test_bimanual_guidance_markers_in_robodojo_intent_and_prompt():
         'robo.align_feature(arm="both"',
         'robo.nudge(arm="both"',
     ):
-        assert marker in prompt_text, f"missing bimanual marker {marker!r}"
+        assert marker in prompt_text, f"missing bimanual marker {marker!r} in {variant}"
+
+
+def test_robodojo_knowledge_variant_selector_default_env_and_cli(monkeypatch, tmp_path):
+    from codeaspolicy import _play_defaults as play_defaults
+    from codeaspolicy.play import build_prompt
+    from codeaspolicy.prompt import KNOWLEDGE_VARIANTS
+
+    assert KNOWLEDGE_VARIANTS == ("fat", "compact")
+    assert play_defaults.KNOWLEDGE_VARIANT == "fat"
+
+    monkeypatch.delenv("CODEASPOLICY_KNOWLEDGE_VARIANT", raising=False)
+    card = TaskCard(
+        suite="arx_x5",
+        task="test",
+        seed=0,
+        task_language="Move the object",
+        object_names=[],
+        robot="robodojo_xpl_rgb",
+    )
+    default_know = knowledge_text("robodojo_xpl_rgb", primitives="no-sam")
+    fat_know = knowledge_text("robodojo_xpl_rgb", primitives="no-sam", variant="fat")
+    compact_know = knowledge_text("robodojo_xpl_rgb", primitives="no-sam", variant="compact")
+    assert default_know == fat_know
+    assert len(fat_know) > len(compact_know) + 3_000
+    assert "Fat Strategy Edition" in fat_know
+    assert "Fat Strategy Edition" not in compact_know
+
+    monkeypatch.setenv("CODEASPOLICY_KNOWLEDGE_VARIANT", "compact")
+    assert knowledge_text("robodojo_xpl_rgb", primitives="no-sam") == compact_know
+    assert (
+        build_prompt("cells", card, budget_s=900, max_programs=None, primitives="no-sam")
+        == build_prompt(
+            "cells",
+            card,
+            budget_s=900,
+            max_programs=None,
+            primitives="no-sam",
+            knowledge_variant="compact",
+        )
+    )
+    # Explicit argument overrides environment variable.
+    assert knowledge_text("robodojo_xpl_rgb", primitives="no-sam", variant="fat") == fat_know
+
+    with pytest.raises(ValueError, match="knowledge variant"):
+        knowledge_text("robodojo_xpl_rgb", primitives="no-sam", variant="invalid")
 
 
 def test_show_all_and_bimanual_policy_wrappers_dispatch_on_fake_backend():

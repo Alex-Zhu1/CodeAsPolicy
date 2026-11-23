@@ -14,6 +14,7 @@ MAX_TURNS = 100
 IMAGES = "on-demand"
 FEEDBACK = "pure"
 PRIMITIVES = "no-sam"
+KNOWLEDGE_VARIANT = "fat"
 
 
 def turn_budget(value: str) -> int | None:

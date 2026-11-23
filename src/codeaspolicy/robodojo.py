@@ -854,32 +854,23 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
     #: Concise docstring overrides for inherited mixin methods under ``intent_only=True``.
     INTENT_DOC_OVERRIDES: ClassVar[dict[str, str]] = {
         "execute_motion": (
-            "Execute immutable coarse C2 motion for one/both arms (no once(); completed IDs never replay).\n\n"
-            "left/right: TCP xyz, Pose, or {'xyz', 'angles': [p,y,r]} (omitted holds). interaction: 'free' | "
-            "'approach' | 'contact'. waypoints=[...] (1..64) joins C2 legs; directions constrains axis; "
-            "holding: 'keep'|'empty'|'retain'; completion: position_m/orientation_deg/verify; constraints: "
-            "max_tilt_deg/z_bounds/keep_out/corridor_m/geometry; max_steps/reserve_steps; preview=True "
-            "(+following); resume via resume_motion(intent_id)."
+            "Execute coarse C2 motion for one/both arms (no once(); completed IDs never replay).\n\n"
+            "left/right: xyz, Pose, or {'xyz', 'angles': [p,y,r]} (omitted holds). interaction: 'free'|'approach'|"
+            "'contact'. waypoints=[...] joins C2 legs; directions/holding ('keep'|'empty'|'retain')/completion/"
+            "constraints (max_tilt_deg/z_bounds/keep_out/corridor_m/geometry)/max_steps/reserve_steps/preview=True; "
+            "resume via resume_motion(intent_id)."
         ),
-        "motion_status": "Read retained motion intent state without moving or refreshing sensors.",
-        "resume_motion": (
-            "Continue remaining motion of intent_id from measured state after receipt reconciliation; "
-            "max_steps optionally raises the cumulative cap."
-        ),
-        "motion_capabilities": (
-            "Report live controller capabilities (speed_control, continuous_trajectory, force_*, collision checks)."
-        ),
-        "object_ref": (
-            "Register a stable session-local logical object reference (0 steps; not physical identity proof)."
-        ),
+        "motion_status": "Read motion intent state (0 steps).",
+        "resume_motion": "Resume intent_id from measured state; max_steps raises cumulative cap.",
+        "motion_capabilities": "Report controller capabilities (speed_control, continuous_trajectory, force_*).",
+        "object_ref": "Register session-local logical object reference (0 steps; not identity proof).",
         "observe_hold": (
-            "Compare held features against post-close baseline (0 steps): returns 'following'/'relative_motion' "
-            "(3D), 'image_consistent'/'image_relative_motion' (2D wrist), 'conflicting_evidence', or 'unknown' "
-            "(landmarks repairs baseline; reset=True after new close)."
+            "Check held features vs post-close baseline (0 steps): 'following'|'relative_motion' (3D), "
+            "'image_consistent'|'image_relative_motion' (2D), 'conflicting_evidence', or 'unknown' (reset=True on new close)."
         ),
-        "snapshot": "Read latest observation metadata (step, observation_id, aligned); refresh=True requests a new capture.",
-        "action_receipt": "Return recorded execution receipt(s) for action_id (or all actions if None).",
-        "reconcile": "Inspect pending/unknown action receipts against the latest captured observation before resuming.",
+        "snapshot": "Read latest observation metadata (step, observation_id, aligned); refresh=True captures new.",
+        "action_receipt": "Return execution receipt(s) for action_id (or all if None).",
+        "reconcile": "Reconcile pending/unknown receipts against latest observation before resuming.",
     }
     #: VLA sentences of the remaining docstrings, removed from the no-VLA reference.
     VLA_REFERENCE_EDITS: ClassVar[tuple[tuple[str, str], ...]] = (

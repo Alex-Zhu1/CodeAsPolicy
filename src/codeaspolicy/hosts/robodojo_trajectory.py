@@ -161,9 +161,9 @@ def _controls(q, durations, blend=None):
     return build()
 
 
-def _bounds(controls, durations):
-    """Certified derivative hulls, tightened by de Casteljau subdivision."""
-    derivatives, bounds = [], []
+def _bounds_full(controls, durations):
+    """Certified derivative hulls (overall and per-joint), tightened by de Casteljau subdivision."""
+    derivatives, bounds, per_joint = [], [], []
     d = controls
     for degree in (5, 4, 3):
         d = degree * np.diff(d, axis=1) / durations[:, None, None]
@@ -178,11 +178,19 @@ def _bounds(controls, durations):
                 right.append(work[:, :, -1])
             pieces = np.concatenate((np.stack(left, axis=2),
                                      np.stack(right[::-1], axis=2)), axis=1)
-        bounds.append(np.max(abs(pieces), axis=(1, 2, 3)))
-    return derivatives, np.asarray(bounds).T
+        joint_max = np.max(abs(pieces), axis=(1, 2))
+        per_joint.append(joint_max)
+        bounds.append(np.max(joint_max, axis=1))
+    return derivatives, np.asarray(bounds).T, np.stack(per_joint, axis=-1)
 
 
-def _path_limits(q, motion):
+def _bounds(controls, durations):
+    """Certified derivative hulls, tightened by de Casteljau subdivision."""
+    derivatives, bounds, _ = _bounds_full(controls, durations)
+    return derivatives, bounds
+
+
+def _path_limits(q, motion, *, arms=None):
     """Conservative per-IK-segment limits in nominal TCP path distance.
 
     A crossing segment is slow in full. Neither smoothing nor simplification
@@ -191,8 +199,12 @@ def _path_limits(q, motion):
     names = ("velocity", "acceleration", "jerk")
     if isinstance(motion, MotionProfile):
         return np.tile([getattr(motion, k) for k in names], (len(q)-1, 1)), None, None
-    xyz = np.array([[kin.tcp(kin.fk(a, row[sl])) for a, sl in
-                    (("left", slice(0, 6)), ("right", slice(6, 12)))] for row in q])
+    arm_slices = tuple(
+        (a, sl)
+        for a, sl in (("left", slice(0, 6)), ("right", slice(6, 12)))
+        if not arms or a in arms
+    ) or (("left", slice(0, 6)), ("right", slice(6, 12)))
+    xyz = np.array([[kin.tcp(kin.fk(a, row[sl])) for a, sl in arm_slices] for row in q])
     travel = np.max(np.linalg.norm(np.diff(xyz, axis=0), axis=2), axis=1)
     progress = np.r_[0., np.cumsum(travel)]
     distance = (progress[:-1] if motion.at == "start" else progress[-1]-progress[1:])
@@ -202,8 +214,36 @@ def _path_limits(q, motion):
     return limits, near, float(progress[-1])
 
 
-def _retime(q, profile, native_dt, blend=None, limits=None):
+def _retime(q, profile, native_dt, blend=None, limits=None, arm_limits=None):
     """Lengthen only constrained segments; neighboring knot derivatives are refitted."""
+    if arm_limits is not None:
+        lim_left = np.array(arm_limits["left"], dtype=float, copy=True)
+        lim_right = np.array(arm_limits["right"], dtype=float, copy=True)
+        lim_left[:, 0] = np.minimum(lim_left[:, 0], .15 / native_dt)
+        lim_right[:, 0] = np.minimum(lim_right[:, 0], .15 / native_dt)
+        lim_12 = np.concatenate((
+            np.repeat(lim_left[:, None, :], 6, axis=1),
+            np.repeat(lim_right[:, None, :], 6, axis=1),
+        ), axis=1)
+        dq = abs(np.diff(q, axis=0))
+        durations = np.maximum(np.max(dq / lim_12[:, :, 0], axis=1), native_dt)
+        for _ in range(32):
+            controls = _controls(q, durations, blend)
+            _, _, joint_bounds = _bounds_full(controls, durations)
+            factors = np.max((joint_bounds / lim_12) ** np.array([1., .5, 1/3]), axis=(1, 2))
+            if np.max(factors) <= 1 + 1e-9:
+                break
+            durations *= np.maximum(1., factors * 1.001)
+        else:
+            durations *= max(1., float(np.max(factors))) * 1.001
+        count = max(1, math.ceil(float(sum(durations)) / native_dt))
+        durations *= count * native_dt / sum(durations)
+        controls = _controls(q, durations, blend)
+        derivatives, bounds, joint_bounds = _bounds_full(controls, durations)
+        if np.any(joint_bounds > lim_12 * (1 + 1e-8)):
+            raise ValueError("trajectory retiming did not satisfy derivative limits")
+        return controls, derivatives, durations, bounds, count
+
     if limits is None:
         limits = np.tile([profile.velocity, profile.acceleration, profile.jerk], (len(q)-1, 1))
     limits = np.array(limits, dtype=float, copy=True)
@@ -230,8 +270,9 @@ def _retime(q, profile, native_dt, blend=None, limits=None):
 
 
 def parameterize(start, path, clock, profile=None, *, max_actions=10000, check=None,
-                 line_tolerance_m=None, _blend=None, _attempt=0,
-                 _simplify_tolerance=1e-4):
+                 line_tolerance_m=None, rot_tolerance_deg=1.0, arm_profiles=None,
+                 line_arms=None, preserve_knots=None,
+                 _blend=None, _attempt=0, _simplify_tolerance=1e-4):
     """Return native blocks and an auditable timing summary, before any dispatch.
 
     Monotone joint controls keep each spline in its adjacent joint ranges.
@@ -240,23 +281,67 @@ def parameterize(start, path, clock, profile=None, *, max_actions=10000, check=N
     Geometry must still be checked on every emitted substep by the caller.
     """
     profile = motion_from_payload(profile if profile is not None else {})
+    parsed_arm_profiles = (
+        {a: motion_from_payload(arm_profiles[a]) for a in kin.ARMS}
+        if arm_profiles is not None else None
+    )
+    checked_line_set = set(kin.ARMS) if line_arms is None else set(line_arms)
     dt, block = clock["physics_dt_s"], clock["substeps"]
     native_dt = dt * block
     q = np.asarray([[*p["left"], *p["right"]] for p in [start, *path]], dtype=float)
     if q.ndim != 2 or q.shape[1] != 12 or not np.isfinite(q).all():
         raise ValueError("trajectory needs finite six-joint targets for both arms")
-    q = q[np.r_[True, np.max(np.abs(np.diff(q, axis=0)), axis=1) > 1e-12]]
+    keep_mask = np.r_[True, np.max(np.abs(np.diff(q, axis=0)), axis=1) > 1e-12]
+    q = q[keep_mask]
     if len(q) == 1:
         q = np.repeat(q, 2, axis=0)
     original = q
-    original_limits, near, travel = _path_limits(q, profile)
+    original_limits, near, travel = _path_limits(q, profile, arms=checked_line_set)
     boundaries = set(np.flatnonzero(np.any(np.diff(original_limits, axis=0), axis=1)) + 1)
+    if preserve_knots:
+        for raw_idx in preserve_knots:
+            if 0 <= raw_idx < len(keep_mask):
+                dedup_idx = int(np.sum(keep_mask[:raw_idx + 1]) - 1)
+                if 0 < dedup_idx < len(q) - 1:
+                    boundaries.add(dedup_idx)
+    orig_arm_limits = None
+    if parsed_arm_profiles is not None:
+        orig_arm_limits = {}
+        for a in kin.ARMS:
+            a_lim, _, _ = _path_limits(
+                q, parsed_arm_profiles[a],
+                arms={a} if a in checked_line_set else checked_line_set,
+            )
+            orig_arm_limits[a] = a_lim
+            boundaries.update(np.flatnonzero(np.any(np.diff(a_lim, axis=0), axis=1)) + 1)
     knots = _simplify(q, preserve=boundaries, tolerance=_simplify_tolerance)
     q = q[knots]
     limits = np.array([original_limits[a:b].min(axis=0) for a, b in zip(knots[:-1], knots[1:])])
-    p, derivatives, durations, bounds, count = _retime(q, profile, native_dt, _blend, limits)
+    arm_limits = (
+        {
+            arm: np.array([orig_arm_limits[arm][a:b].min(axis=0) for a, b in zip(knots[:-1], knots[1:])])
+            for arm in kin.ARMS
+        }
+        if orig_arm_limits is not None else None
+    )
+    p, derivatives, durations, bounds, count = _retime(
+        q, profile, native_dt, _blend, limits, arm_limits=arm_limits,
+    )
+    if arm_limits is not None:
+        lim_l = np.array(arm_limits["left"], dtype=float, copy=True)
+        lim_r = np.array(arm_limits["right"], dtype=float, copy=True)
+        lim_l[:, 0] = np.minimum(lim_l[:, 0], .15 / native_dt)
+        lim_r[:, 0] = np.minimum(lim_r[:, 0], .15 / native_dt)
+        lim_12 = np.concatenate((
+            np.repeat(lim_l[:, None, :], 6, axis=1),
+            np.repeat(lim_r[:, None, :], 6, axis=1),
+        ), axis=1)
+        ratios = np.max(_bounds_full(p, durations)[2] / lim_12, axis=(0, 1))
+    else:
+        eff_limits = np.array(limits, dtype=float, copy=True)
+        eff_limits[:, 0] = np.minimum(eff_limits[:, 0], .15 / native_dt)
+        ratios = np.max(bounds / eff_limits, axis=0)
     maxima = np.max(bounds, axis=0)
-    ratios = np.max(bounds / limits, axis=0)
     estimate = dict(profile=profile.payload(), time_domain="simulation",
         physics_dt_s=dt, native_dt_s=native_dt, planned_duration_s=count * native_dt,
         planned_steps=count, continuity="C2", endpoint_velocity="zero",
@@ -288,21 +373,26 @@ def parameterize(start, path, clock, profile=None, *, max_actions=10000, check=N
     positions = _evaluate(p[indices], u)
     velocities = _evaluate(derivatives[0][indices], u)
     positions[-1], velocities[-1] = q[-1], 0.0
+    checked_line_pairs = tuple(
+        (arm, sl)
+        for arm, sl in (("left", slice(0, 6)), ("right", slice(6, 12)))
+        if arm in checked_line_set
+    )
     references = {
         arm: [kin.fk(arm, values[sl]) for values in original]
-        for arm, sl in (("left", slice(0, 6)), ("right", slice(6, 12)))
-    } if line_tolerance_m is not None else {}
+        for arm, sl in checked_line_pairs
+    } if (line_tolerance_m is not None and checked_line_pairs) else {}
     original_s = np.r_[0., np.cumsum(np.max(abs(np.diff(original, axis=0)), axis=1))]
     # Validate actual substeps, including blends between the original IK knots.
     def validate(i, values):
-        if line_tolerance_m is not None:
+        if line_tolerance_m is not None and checked_line_pairs:
             a, b = knots[indices[i]:indices[i]+2]
             chord = original[b] - original[a]
             fraction = np.clip(np.dot(values-original[a], chord)
                                / max(np.dot(chord, chord), 1e-30), 0, 1)
             distance = original_s[a] + fraction * (original_s[b] - original_s[a])
             reference = min(b-1, max(a, np.searchsorted(original_s, distance, side="left")-1))
-            for arm, sl in (("left", slice(0, 6)), ("right", slice(6, 12))):
+            for arm, sl in checked_line_pairs:
                 first, last = references[arm][reference:reference + 2]
                 pose = kin.fk(arm, values[sl])
                 begin, end, now = kin.tcp(first), kin.tcp(last), kin.tcp(pose)
@@ -316,7 +406,7 @@ def parameterize(start, path, clock, profile=None, *, max_actions=10000, check=N
                                  if angle > 1e-6 else 0.)
                 expected_rotation = kin.slerp(first[:3, :3], last[:3, :3],
                                              np.clip(turn_fraction, 0, 1))
-                if kin.rotation_error(pose[:3, :3], expected_rotation) > 1.0:
+                if kin.rotation_error(pose[:3, :3], expected_rotation) > rot_tolerance_deg:
                     raise ValueError(f"{arm}: timed blending leaves orientation path tolerance")
         if check is not None:
             check({"left": values[:6], "right": values[6:]})
@@ -345,6 +435,9 @@ def parameterize(start, path, clock, profile=None, *, max_actions=10000, check=N
                 return parameterize(start, path, clock, profile.payload(),
                                     max_actions=max_actions, check=check,
                                     line_tolerance_m=line_tolerance_m,
+                                    rot_tolerance_deg=rot_tolerance_deg,
+                                    arm_profiles=arm_profiles, line_arms=line_arms,
+                                    preserve_knots=preserve_knots,
                                     _simplify_tolerance=1e-10)
             raise first_error
         blend = np.ones(len(q)) if _blend is None else _blend.copy()
@@ -356,6 +449,9 @@ def parameterize(start, path, clock, profile=None, *, max_actions=10000, check=N
         # the entire curve again. Never relax the caller's geometry tolerance.
         return parameterize(start, path, clock, profile.payload(), max_actions=max_actions,
                             check=check, line_tolerance_m=line_tolerance_m,
+                            rot_tolerance_deg=rot_tolerance_deg,
+                            arm_profiles=arm_profiles, line_arms=line_arms,
+                            preserve_knots=preserve_knots,
                             _blend=blend, _attempt=_attempt+1,
                             _simplify_tolerance=_simplify_tolerance)
     ways = []

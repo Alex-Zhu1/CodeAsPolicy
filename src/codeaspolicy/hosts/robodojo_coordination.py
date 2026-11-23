@@ -305,16 +305,38 @@ class Controller:
         tracking_orientation_tolerance_deg=None,
         allow_joint_fallback=False,
         simplify_tolerance=1e-4,
+        joint_arms=(),
+        held_arms=(),
+        arm_motions=None,
+        line_tolerance_m=0.003,
+        rot_tolerance_deg=1.0,
     ):
         started = time.monotonic()
         if type(preview) is not bool or type(allow_joint_fallback) is not bool:
             raise ValueError("preview and allow_joint_fallback must be bool")
         _positive(simplify_tolerance, "simplify_tolerance", 0.5)
+        if line_tolerance_m is not None:
+            _positive(line_tolerance_m, "line_tolerance_m", 0.05)
+        _positive(rot_tolerance_deg, "rot_tolerance_deg", 20.0)
         _positive(max_steps, "max_steps", 10000, integer=True)
         _positive(timeout_s, "timeout_s", 3600)
         _positive(checkpoint_steps, "checkpoint_steps", 8, integer=True)
         if type(keep_relative) is not bool or type(require_inter_arm_clearance) is not bool:
             raise ValueError("constraint switches must be bool")
+        if joint_arms is not None and (
+            not isinstance(joint_arms, (list, tuple, set, frozenset))
+            or set(joint_arms) - set(kin.ARMS)
+        ):
+            raise ValueError("joint_arms must name a subset of left/right")
+        if held_arms is not None and (
+            not isinstance(held_arms, (list, tuple, set, frozenset))
+            or set(held_arms) - set(kin.ARMS)
+        ):
+            raise ValueError("held_arms must name a subset of left/right")
+        if arm_motions is not None and (
+            not isinstance(arm_motions, dict) or set(arm_motions) != set(kin.ARMS)
+        ):
+            raise ValueError("arm_motions must map both left and right")
         if set(targets) - set(kin.ARMS) or set(grippers) != set(kin.ARMS):
             raise ValueError("targets/grippers must name left/right")
         if any(v not in ("keep", "open", "close") for v in grippers.values()):
@@ -343,7 +365,7 @@ class Controller:
         snap = self.observations.get(observation_id)
         current = self._snapshot()
         goals = dict(current["poses"])
-        for leg in route:
+        for leg_idx, leg in enumerate(route):
             goals.update({a: _matrix(p) for a, p in leg.items()})
         limits = dict(
             position=position_tolerance_m,
@@ -396,31 +418,84 @@ class Controller:
             return reject("unsupported: timed joint trajectories")
         can_joint_fallback = allow_joint_fallback and not keep_relative
         used_joint_fallback = False
+        joint_arm_set = set() if keep_relative else set(joint_arms or ())
+        held_arm_set = set(held_arms or ()) - joint_arm_set
+        line_arm_tuple = tuple(a for a in kin.ARMS if a not in joint_arm_set)
         rel = np.linalg.inv(snap["poses"]["left"]) @ snap["poses"]["right"]
         q = {a: np.asarray(snap["joints"][a], float) for a in kin.ARMS}
         poses = {a: snap["poses"][a].copy() for a in kin.ARMS}
         ways = []
+        via_knot_indices = []
         arms = kin.ARMS
         commands = dict(grippers)
-        for leg in route:
+        openings_snap = snap.get("opening") or {}
+        travel_ops = {
+            a: (
+                1.0 if commands.get(a) == "open"
+                else float(openings_snap[a])
+                if isinstance(openings_snap.get(a), (int, float)) and math.isfinite(openings_snap[a])
+                else 0.5
+            )
+            for a in kin.ARMS
+        }
+
+        def _solve_joint_goal(arm_name, goal_mat, cur_q_map):
+            other = "right" if arm_name == "left" else "left"
+            return kin.best_solution(
+                arm_name,
+                goal_mat,
+                cur_q_map[arm_name],
+                pos_tol=position_tolerance_m,
+                rot_tol_deg=orientation_tolerance_deg,
+                extra_seeds=[(0.0,) * 6],
+                other_arm_q=(
+                    cur_q_map[other]
+                    if (require_inter_arm_clearance and has_inter_arm)
+                    else None
+                ),
+                opening=travel_ops[arm_name],
+                other_opening=travel_ops[other],
+            )
+
+        for leg_idx, leg in enumerate(route):
             leg_goals = {a: _matrix(leg[a]) if a in leg else poses[a] for a in kin.ARMS}
             begin = {a: poses[a].copy() for a in kin.ARMS}
+            joint_leg_goals = {}
+            for a in joint_arm_set:
+                dist_j, ang_j = _errors(poses[a], leg_goals[a])
+                if dist_j <= 1e-6 and ang_j <= 1e-4:
+                    joint_leg_goals[a] = q[a].copy()
+                else:
+                    res_j = _solve_joint_goal(a, leg_goals[a], q)
+                    if not res_j.ok or res_j.collides:
+                        return reject(f"{a}: unreachable or table collision at goal")
+                    err_jm, err_jd = _errors(tools._pose_of(a, res_j.q), leg_goals[a])
+                    if err_jm > position_tolerance_m or err_jd > orientation_tolerance_deg:
+                        return reject(f"{a}: IK cannot meet requested tolerance")
+                    joint_leg_goals[a] = np.asarray(res_j.q, float)
             counts = [1]
-            for a in arms:
+            for a in line_arm_tuple:
                 distance, angle = _errors(begin[a], leg_goals[a])
                 counts.extend((math.ceil(distance / max_step_m), math.ceil(angle / max_step_deg)))
+            for a in joint_arm_set:
+                counts.append(
+                    math.ceil(
+                        float(np.max(np.abs(joint_leg_goals[a] - q[a]))) / tools.JOINT_STEP_RAD
+                    )
+                )
             count = max(counts)
             raw_count_limit = 1000 if clock is not None else min(1000, max_steps)
             raw_ways_limit = 2000 if clock is not None else max_steps
-            if count > raw_count_limit and not can_joint_fallback:
+            leg_can_fallback = can_joint_fallback or not line_arm_tuple
+            if count > raw_count_limit and not leg_can_fallback:
                 plan["planned_path"] = "joint" if used_joint_fallback else "line"
                 return reject("planned_path_exceeds_native_step_budget")
             q_leg = {a: q[a].copy() for a in kin.ARMS}
             poses_leg = {a: poses[a].copy() for a in kin.ARMS}
             leg_ways = []
-            line_error = None
+            line_error = "joint_arms_requested" if not line_arm_tuple else None
             budget_error = count > raw_count_limit
-            if not budget_error:
+            if not budget_error and line_error is None:
                 knots_q = [{a: q_leg[a].copy() for a in kin.ARMS}]
                 knot_poses = [{a: poses_leg[a].copy() for a in kin.ARMS}]
                 for i in range(1, count + 1):
@@ -430,7 +505,16 @@ class Controller:
                     prev_q = knots_q[-1]
                     solved = {a: prev_q[a].copy() for a in kin.ARMS}
                     solved_poses = {}
-                    for a in arms:
+                    for a in joint_arm_set:
+                        q_interp = q_leg[a] + (joint_leg_goals[a] - q_leg[a]) * (i / count)
+                        if kin.clearance_violations(a, q_interp):
+                            line_error = f"{a}: interpolated path intersects table"
+                            break
+                        solved[a] = q_interp
+                        solved_poses[a] = tools._pose_of(a, q_interp)
+                    if line_error is not None:
+                        break
+                    for a in line_arm_tuple:
                         desired = np.eye(4)
                         desired[:3, 3] = (begin[a][:3, 3]
                                            + (leg_goals[a][:3, 3] - begin[a][:3, 3]) * i / count)
@@ -474,11 +558,12 @@ class Controller:
                                 if kin.clearance_violations(a, point[a]):
                                     line_error = f"{a}: interpolated path intersects table"
                                     break
-                                dist, angle = _errors(now[a], poses_leg[a])
-                                # IK tolerance can perturb an ideal Cartesian sample slightly.
-                                if dist > max_step_m + 0.001 or angle > max_step_deg + 0.5:
-                                    line_error = f"{a}: interpolated path exceeds TCP step limit"
-                                    break
+                                if a in line_arm_tuple:
+                                    dist, angle = _errors(now[a], poses_leg[a])
+                                    # IK tolerance can perturb an ideal Cartesian sample slightly.
+                                    if dist > max_step_m + 0.001 or angle > max_step_deg + 0.5:
+                                        line_error = f"{a}: interpolated path exceeds TCP step limit"
+                                        break
                             if line_error is not None:
                                 break
                             if keep_relative and self._relative_error(now, rel, limits):
@@ -517,9 +602,10 @@ class Controller:
                             for a in kin.ARMS:
                                 if kin.clearance_violations(a, cand_q[a]):
                                     return None, None, f"{a}: interpolated path intersects table"
-                                dist, angle = _errors(cand_poses[a], cur_poses[a])
-                                if dist > max_step_m + 0.001 or angle > max_step_deg + 0.5:
-                                    return None, None, f"{a}: interpolated path exceeds TCP step limit"
+                                if a in line_arm_tuple:
+                                    dist, angle = _errors(cand_poses[a], cur_poses[a])
+                                    if dist > max_step_m + 0.001 or angle > max_step_deg + 0.5:
+                                        return None, None, f"{a}: interpolated path exceeds TCP step limit"
                             if keep_relative and self._relative_error(cand_poses, rel, limits):
                                 return (
                                     None,
@@ -558,7 +644,7 @@ class Controller:
                                     s_cap = t0 + lam_max * (t1 - t0)
                                     break
                                 tcp_over = False
-                                for a in kin.ARMS:
+                                for a in line_arm_tuple:
                                     d_k, ang_k = _errors(knot_poses[seg + 1][a], poses_cur[a])
                                     if d_k > max_step_m + 0.001 or ang_k > max_step_deg + 0.5:
                                         tcp_over = True
@@ -622,27 +708,35 @@ class Controller:
             if line_error is None:
                 ways.extend(leg_ways)
                 q, poses = q_leg, poses_leg
-            elif not can_joint_fallback:
+                if leg_idx < len(route) - 1:
+                    via_knot_indices.append(len(ways))
+            elif not leg_can_fallback:
                 return reject(line_error)
             else:
-                solved_goal = {}
-                for a in arms:
+                solved_goal = dict(joint_leg_goals)
+                cur_q_ref = dict(q)
+                cur_q_ref.update(solved_goal)
+                ordered_arms = sorted(
+                    arms,
+                    key=lambda a: _errors(poses[a], leg_goals[a])[0]
+                    + _errors(poses[a], leg_goals[a])[1],
+                )
+                for a in ordered_arms:
+                    if a in solved_goal:
+                        continue
                     dist_goal, ang_goal = _errors(poses[a], leg_goals[a])
                     if dist_goal <= 1e-6 and ang_goal <= 1e-4:
                         solved_goal[a] = q[a].copy()
+                        cur_q_ref[a] = solved_goal[a]
                         continue
-                    res = kin.best_solution(
-                        a, leg_goals[a], q[a],
-                        pos_tol=position_tolerance_m,
-                        rot_tol_deg=orientation_tolerance_deg,
-                        extra_seeds=[(0.0,) * 6],
-                    )
+                    res = _solve_joint_goal(a, leg_goals[a], cur_q_ref)
                     if not res.ok or res.collides:
                         return reject(line_error)
                     err_m, err_deg = _errors(tools._pose_of(a, res.q), leg_goals[a])
                     if err_m > position_tolerance_m or err_deg > orientation_tolerance_deg:
                         return reject(line_error)
                     solved_goal[a] = np.asarray(res.q, float)
+                    cur_q_ref[a] = solved_goal[a]
                 fallback_clock = trajectory.backend(self.primitives) if native else clock
                 step_rad = (
                     tools.JOINT_STEP_RAD
@@ -688,7 +782,35 @@ class Controller:
                     now = {a: tools._pose_of(a, point[a]) for a in kin.ARMS}
                     for a in kin.ARMS:
                         if kin.clearance_violations(a, point[a]):
-                            return reject(line_error)
+                            return reject(
+                                f"{a}: interpolated path intersects table"
+                                if line_error == "joint_arms_requested" else line_error
+                            )
+                        if line_error != "joint_arms_requested" and a in held_arm_set:
+                            p0 = begin[a][:3, 3]
+                            p1 = leg_goals[a][:3, 3]
+                            min_end_z = float(min(p0[2], p1[2]))
+                            if min_end_z < 0.88:
+                                pt = now[a][:3, 3]
+                                if pt[2] < min_end_z - 0.02 and pt[2] < 0.86:
+                                    return reject(
+                                        f"{a}: joint fallback dips TCP to z={pt[2]:.3f}m near table ({line_error})"
+                                    )
+                                seg_vec = p1 - p0
+                                seg_len2 = float(np.dot(seg_vec, seg_vec))
+                                proj = p0 + (
+                                    np.clip(float(np.dot(pt - p0, seg_vec)) / seg_len2, 0.0, 1.0) * seg_vec
+                                    if seg_len2 > 1e-9 else 0.0
+                                )
+                                chord_dev = float(np.linalg.norm(pt - proj))
+                                if pt[2] < 0.89 and chord_dev > 0.055:
+                                    plan["inter_arm_note"] = (
+                                        f"Rejected low-altitude joint fallback for held {a} arm "
+                                        f"(sweeps {chord_dev * 100.0:.1f} cm off straight chord below z=0.89 m after "
+                                        f"{line_error!r}). Keep current jaw orientation on vertical lifts "
+                                        f"(e.g. robo.fk({a!r}).shifted(dz=...)) or adjust target height/pitch."
+                                    )
+                                    return reject(f"{a}: unsafe_low_joint_fallback_sweep ({line_error})")
                     joint_ways.append(dict(joints=point, grippers=dict(commands)))
                     poses_joint = now
                 used_joint_fallback = True
@@ -704,6 +826,8 @@ class Controller:
                     return reject("planned_path_exceeds_native_step_budget")
                 ways.extend(joint_ways)
                 q, poses = solved_goal, poses_joint
+                if leg_idx < len(route) - 1:
+                    via_knot_indices.append(len(ways))
 
         plan["planned_path"] = "joint" if used_joint_fallback else "line"
         plan["goal_joints"] = {a: q[a].tolist() for a in kin.ARMS}
@@ -722,17 +846,22 @@ class Controller:
                           if any(v != "keep" for v in grippers.values()) else 0)
             status = self.primitives.env.get_status()
             available = min(max_steps, status.get("step_limit", 10000) - status.get("step", 0))
+            eff_line_tol = None if (used_joint_fallback or not line_arm_tuple) else line_tolerance_m
             try:
                 ways, plan["trajectory"] = trajectory.parameterize(
                     snap["joints"], [w["joints"] for w in ways], clock, motion,
                     max_actions=available - grip_steps, check=check,
-                    line_tolerance_m=None if used_joint_fallback else 0.003,
+                    line_tolerance_m=eff_line_tol,
+                    rot_tolerance_deg=rot_tolerance_deg,
+                    arm_profiles=arm_motions,
+                    line_arms=line_arm_tuple,
+                    preserve_knots=via_knot_indices or None,
                     _simplify_tolerance=simplify_tolerance,
                 )
                 previous = snap["poses"]
                 for way in ways:
                     way["grippers"] = dict(commands)
-                    if not used_joint_fallback:
+                    if not used_joint_fallback and line_arm_tuple:
                         block = way.get("trajectory")
                         samples = (
                             [{a: row[idx * 6:(idx + 1) * 6] for idx, a in enumerate(kin.ARMS)}
@@ -741,7 +870,7 @@ class Controller:
                         )
                         for joints_sample in samples:
                             now = {a: tools._pose_of(a, joints_sample[a]) for a in kin.ARMS}
-                            for a in kin.ARMS:
+                            for a in line_arm_tuple:
                                 dist, angle = _errors(now[a], previous[a])
                                 if dist > max_step_m + 0.001 or angle > max_step_deg + 0.5:
                                     raise ValueError(f"{a}: timed path exceeds TCP step limit")

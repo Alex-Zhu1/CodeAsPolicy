@@ -759,7 +759,15 @@ def test_thin_retain_carry_timing_and_checkpoint_steps_8_cut_steps_and_chunks(tm
     )
     assert norm_preview["accepted"]
     assert norm_preview["policy"]["motion"] == {
-        "velocity": 2.2, "acceleration": 20.0, "jerk": 950.0, "phase": "carry",
+        "velocity": 2.8, "acceleration": 24.0, "jerk": 950.0, "phase": "carry",
+    }
+    tilt_preview = robo2.execute_motion(
+        "tilt_carry", right=start2.shifted(dz=0.10),
+        holding={"right": "retain"}, constraints={"max_tilt_deg": 15.0}, preview=True,
+    )
+    assert tilt_preview["accepted"]
+    assert tilt_preview["policy"]["motion"] == {
+        "velocity": 2.0, "acceleration": 16.0, "jerk": 850.0, "phase": "carry",
     }
     app_normal = empty_move(
         robo2, "app_normal", right=start2.shifted(dz=0.06),
@@ -1059,6 +1067,153 @@ def test_retain_holding_stop_attaches_thin_part_keep_note(tmp_path):
     )
     assert result["stop_reason"] == "right: holding_requirement"
     assert "holding='keep'" in (result.get("note") or "")
+
+
+def test_mixed_empty_and_retain_bimanual_decouples_joint_return_and_timing(tmp_path):
+    env, robo, host = station(tmp_path / "mixed_bimanual")
+    # Put left arm out over central workspace rotated 100 deg; right arm holds rigid block
+    p_left_out = np.eye(4)
+    p_left_out[:3, 3] = [-0.06, -0.10, 0.85]
+    p_left_out[:3, :3] = kin.orientation(85.0, -75.0, 0.0)
+    s_left = kin.best_solution("left", p_left_out, env.joints["left"])
+    assert s_left.ok
+    env.joints["left"] = list(s_left.q)
+    host._primitives._grip_commands = {"left": 1.0, "right": 0.0}
+    env.grips = {"left": 1.0, "right": 0.12}
+
+    right_goal = robo.observe().right.shifted(dx=0.04, dz=0.05)
+    left_home = robo.home_pose("left")
+    mixed = robo.execute_motion(
+        "mixed_retreat_and_carry",
+        left=left_home,
+        right=right_goal,
+        holding={"left": "empty", "right": "retain"},
+        max_steps=80,
+    )
+    assert mixed["reached"], mixed
+    assert mixed["policy"]["joint_arms"] == ["left"]
+    assert mixed["intent_steps_used"] <= 30
+
+    # Inter-arm collision is still strictly enforced in mixed joint+line mode
+    env2, robo2, host2 = station(tmp_path / "mixed_collide")
+    host2._primitives._grip_commands = {"left": 1.0, "right": 0.0}
+    env2.grips = {"left": 1.0, "right": 0.12}
+    shared_center = {"xyz": [0.0, -0.18, 0.84], "angles": [60.0, 0.0, 0.0]}
+    rej = robo2.execute_motion(
+        "mixed_clash",
+        left=shared_center,
+        right=shared_center,
+        holding={"left": "empty", "right": "retain"},
+    )
+    assert rej["status"] == "rejected"
+    assert "inter_arm_collision" in (rej.get("stop_reason") or "")
+    assert not env2.actions
+
+
+def test_free_space_carry_tolerates_bounded_servo_lag_while_enforcing_arrival(tmp_path):
+    env, robo, host = _precision_station(tmp_path / "free_lag")
+    host._primitives._grip_commands = {"right": 0.0}
+    env.grips["right"] = 0.15
+    goal = robo.observe().right.shifted(dx=-0.06, dz=0.04).rotated([0, 0, 1], 35)
+    prev = robo.execute_motion(
+        "carry_lag_check", right=goal, holding={"right": "retain"}, preview=True,
+    )
+    assert prev["accepted"]
+    count = prev["planned_steps"]
+    step = env.step
+
+    def phase_lag(action):
+        val = step(action)
+        if len(env.actions) < count:
+            _offset_measured_pose(env, dz=-0.013, angle=7.0)
+        return val
+
+    env.step = phase_lag
+    res = robo.execute_motion("carry_lag_ok", right=goal, holding={"right": "retain"}, max_steps=80)
+    assert res["reached"], res
+    assert len(env.actions) == count
+    assert res["arms"]["right"]["position_error_m"] <= 0.01
+    assert res["arms"]["right"]["orientation_error_deg"] <= 5.0
+
+
+def test_joint_fallback_minimizes_body_delta_q_and_free_waypoints_allow_fallback(tmp_path):
+    import math
+
+    env, robo, host = station(tmp_path / "ik_min_dq")
+    p0 = np.eye(4)
+    p0[:3, 3] = [-0.15, -0.16, 0.84]
+    p0[:3, :3] = kin.orientation(85.0, 10.0, 0.0)
+    s0 = kin.best_solution("left", p0, env.joints["left"])
+    assert s0.ok
+    env.joints["left"] = list(s0.q)
+    host._primitives._grip_commands = {"left": 0.0, "right": 1.0}
+    env.grips = {"left": 0.16, "right": 1.0}
+
+    # 125-deg reorientation across workspace: should stay on same shoulder/elbow branch (<35 steps)
+    p_goal = {"xyz": [0.06, -0.18, 0.84], "angles": [85.0, -115.0, 0.0]}
+    res_single = robo.execute_motion(
+        "swap_carry_compact", left=p_goal, holding={"left": "keep"}, max_steps=60,
+    )
+    assert res_single["reached"], res_single
+    assert res_single["intent_steps_used"] <= 36
+
+    # Multi-leg free waypoints crossing wrist joint-6 limit smoothly bridge via per-leg joint fallback
+    env_w, robo_w, host_w = station(tmp_path / "wp_fallback")
+    q_start = [0.0, 0.9, 1.1, -0.43, 0.15, 2.85]
+    env_w.joints["right"] = list(q_start)
+    host_w._primitives._grip_commands = {"left": 1.0, "right": 0.0}
+    env_w.grips = {"left": 1.0, "right": 0.16}
+    wp1 = robo_w.fk("right", [0.0, 0.9, 1.1, -0.43, 0.15, 2.85 + math.radians(40.0) - 2.0 * math.pi])
+    wp2 = robo_w.fk("right", [0.12, 0.85, 1.05, -0.40, 0.15, -2.55])
+    res_wp = robo_w.execute_motion(
+        "continuous_carry_waypoints",
+        waypoints=[{"right": wp1}, {"right": wp2}],
+        holding={"right": "keep"},
+        max_steps=110,
+    )
+    assert res_wp["reached"], res_wp
+    assert res_wp["intent_steps_used"] <= 105
+    assert max(abs(a - b) for a, b in zip(env_w.joints["right"][:5], [0.12, 0.85, 1.05, -0.40, 0.15])) < 0.05
+
+    # Multi-waypoint Cartesian free carry simplifies interior knots without blend=0 knot explosion
+    env_c, robo_c, host_c = station(tmp_path / "wp_line_fast")
+    p_c0 = np.eye(4)
+    p_c0[:3, 3] = [-0.24, -0.15, 0.835]
+    p_c0[:3, :3] = kin.orientation(90.0, 0.0, 0.0)
+    s_c0 = kin.best_solution("left", p_c0, env_c.joints["left"])
+    assert s_c0.ok
+    env_c.joints["left"] = list(s_c0.q)
+    host_c._primitives._grip_commands = {"left": 0.0, "right": 1.0}
+    env_c.grips = {"left": 0.15, "right": 1.0}
+    wp_mid = {"xyz": [-0.08, -0.18, 0.835], "angles": [90.0, -55.0, 0.0]}
+    wp_end = {"xyz": [0.08, -0.20, 0.835], "angles": [90.0, -110.0, 0.0]}
+    res_fast_wp = robo_c.execute_motion(
+        "red_transfer_fast",
+        waypoints=[{"left": wp_mid}, {"left": wp_end}],
+        holding={"left": "keep"},
+        max_steps=80,
+    )
+    assert res_fast_wp["reached"], res_fast_wp
+    assert res_fast_wp["intent_steps_used"] <= 36
+
+    # Low-altitude held vertical lift with unflipped 180-deg jaw spin rejects sweep before dispatch
+    env_s, robo_s, host_s = station(tmp_path / "low_sweep_guard")
+    p_low = robo_s.pose_from_axes((-0.08, -0.30, 0.838), (0, 0, -1), (1, 0, 0))
+    s_low = robo_s.ik("right", p_low)
+    assert s_low.ok
+    env_s.joints["right"] = list(s_low.joints)
+    host_s._primitives._grip_commands = {"left": 1.0, "right": 0.0}
+    env_s.grips = {"left": 1.0, "right": 0.15}
+    bad_lift = robo_s.pose_from_axes((-0.08, -0.30, 0.94), (0, 0, -1), (-1, 0, 0))
+    rej_lift = robo_s.execute_motion("unsafe_lift", right=bad_lift, holding={"right": "keep"})
+    assert rej_lift["status"] == "rejected"
+    assert rej_lift["intent_steps_used"] == 0 and not env_s.actions
+    safe_lift = robo_s.execute_motion(
+        "safe_fk_lift", right=robo_s.observe().right.shifted(dz=0.04), holding={"right": "keep"},
+    )
+    assert safe_lift["reached"], safe_lift
+    assert safe_lift["intent_steps_used"] <= 16
+
 
 
 

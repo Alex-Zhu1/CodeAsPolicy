@@ -202,18 +202,31 @@ class IntentController:
                     return True
             return False
 
-        empty = all(_effectively_empty(a) for a in active_arms)
+        constraints = contract.get("constraints") or {}
+
+        def _arm_has_corridor(arm):
+            c = constraints.get("corridor_m")
+            if c is None:
+                return False
+            return arm in c if isinstance(c, dict) else True
+
+        empty_map = {a: _effectively_empty(a) for a in kin.ARMS}
+        empty = all(empty_map[a] for a in active_arms)
         thin_retain = any(
             contract["holding"].get(a) == "retain"
             and initial_openings.get(a, 1.0) <= .04
             for a in active_arms
         )
+        tilt_constrained = "max_tilt_deg" in constraints
+        transit_profile = MotionProfile(velocity=3.0, acceleration=24.0, jerk=950.0, phase="transit")
         far_profile = (
-            MotionProfile(velocity=3.0, acceleration=24.0, jerk=950.0, phase="transit")
+            transit_profile
             if empty
             else MotionProfile(velocity=2.0, acceleration=16.0, jerk=900.0, phase="carry")
             if thin_retain
-            else MotionProfile(velocity=2.2, acceleration=20.0, jerk=950.0, phase="carry")
+            else MotionProfile(velocity=2.0, acceleration=16.0, jerk=850.0, phase="carry")
+            if tilt_constrained
+            else MotionProfile(velocity=2.8, acceleration=24.0, jerk=950.0, phase="carry")
         )
         precise = record["position_m"] < .004 or record["orientation_deg"] < 2.
         near = "precision" if precise else "approach"
@@ -228,8 +241,13 @@ class IntentController:
             spacing = .02
         elif mode in ("free", "approach"):
             # Region scales with the requested accuracy, not an object's label.
+            precise_vel_cap = (
+                1.4
+                if (mode == "free" and not empty and not thin_retain and not tilt_constrained)
+                else 0.9
+            )
             near_profile = MotionProfile(
-                velocity=min(far_profile.velocity, 0.9 if precise else 1.6),
+                velocity=min(far_profile.velocity, precise_vel_cap if precise else 1.6),
                 acceleration=min(far_profile.acceleration, 18.0 if precise else 20.0),
                 jerk=min(far_profile.jerk, 800.0 if precise else 900.0),
                 phase=near,
@@ -240,17 +258,47 @@ class IntentController:
         else:
             profile = resolve_motion(near)
             spacing = .004 if precise else .01
+        mixed_joint_arms = ()
+        mixed_arm_motions = None
+        if mode == "free" and not contract["keep_relative"] and not empty:
+            cand_joint = tuple(
+                a for a in active_arms
+                if empty_map[a]
+                and a not in contract["directions"]
+                and not _arm_has_corridor(a)
+            )
+            if cand_joint:
+                mixed_joint_arms = cand_joint
+                held_payload = profile.payload()
+                empty_payload = MotionProfile(
+                    velocity=3.45, acceleration=60.0, jerk=3000.0, phase="transit",
+                ).payload()
+                mixed_arm_motions = {
+                    a: (empty_payload if empty_map[a] else held_payload)
+                    for a in kin.ARMS
+                }
+        record["_joint_arms"] = mixed_joint_arms
+        record["_held_arms"] = tuple(a for a in active_arms if not empty_map[a])
+        record["_arm_motions"] = mixed_arm_motions
         # Servo tracking during travel and accuracy at the final resting target
         # serve different purposes. These bounds follow interaction, not a task
         # label or the requested arrival precision. Hard geometry/holding guards
         # remain independent and can stop motion inside this envelope.
         tracking_m, tracking_deg = {
-            "free": (.01, 5.), "approach": (.005, 3.), "contact": (.0025, 3.),
+            "free": (.01, 5.) if empty else (.018, 9.),
+            "approach": (.005, 3.),
+            "contact": (.0025, 3.),
         }[mode]
-        return dict(motion=profile.payload(), max_step_m=spacing,
-                    max_step_deg=8. if (mode == "free" and not precise) else 5.,
-                    tracking_position_tolerance_m=tracking_m,
-                    tracking_orientation_tolerance_deg=tracking_deg)
+        out_policy = dict(
+            motion=profile.payload(),
+            max_step_m=spacing,
+            max_step_deg=8. if (mode == "free" and not precise) else 5.,
+            tracking_position_tolerance_m=tracking_m,
+            tracking_orientation_tolerance_deg=tracking_deg,
+        )
+        if mixed_joint_arms:
+            out_policy["joint_arms"] = list(mixed_joint_arms)
+        return out_policy
 
     def _retreat_clearance(self, record):
         if record["contract"]["interaction"] not in ("free", "approach"):
@@ -626,21 +674,35 @@ class IntentController:
                 return answer
             return self._stop(record, "intent_or_reserved_episode_budget")
         obs = planner.observe()
+        constraints_cfg = record["contract"].get("constraints") or {}
         allow_joint_fallback = (
             record["contract"]["interaction"] == "free"
             and not record["contract"]["keep_relative"]
             and not record["contract"]["directions"]
-            and "corridor_m" not in (record["contract"].get("constraints") or {})
-            and not waypoints
+            and "corridor_m" not in constraints_cfg
+            and (not waypoints or "max_tilt_deg" not in constraints_cfg)
             and not record.get("preview_route")
         )
         remaining_legs = waypoints[record["waypoint_index"]:] if waypoints else None
         active_goal_matrix = remaining_legs[-1] if remaining_legs else record["goals"]
+        precise = record["position_m"] < .004 or record["orientation_deg"] < 2.
         use_line_simplify = (
             record["contract"]["interaction"] in ("free", "approach")
-            and not waypoints
             and not record.get("preview_route")
         )
+        coarse_free_unconstrained = (
+            record["contract"]["interaction"] == "free"
+            and not precise
+            and not record["contract"]["keep_relative"]
+            and not record["contract"]["directions"]
+            and "corridor_m" not in constraints_cfg
+            and "max_tilt_deg" not in constraints_cfg
+            and not record.get("preview_route")
+        )
+        mixed_joint_arms = tuple(record.get("_joint_arms") or ())
+        held_arms = tuple(record.get("_held_arms") or ())
+        mixed_arm_motions = record.get("_arm_motions")
+        policy_kwargs = {k: v for k, v in record["policy"].items() if k != "joint_arms"}
         arguments = dict(
             observation_id=obs["id"],
             targets={a: self._pose(g) for a, g in active_goal_matrix.items()},
@@ -651,7 +713,12 @@ class IntentController:
             require_inter_arm_clearance=True,
             allow_joint_fallback=allow_joint_fallback,
             simplify_tolerance=0.015 if use_line_simplify else 1e-4,
-            **record["policy"],
+            line_tolerance_m=0.012 if coarse_free_unconstrained else 0.003,
+            rot_tolerance_deg=4.5 if coarse_free_unconstrained else 1.0,
+            joint_arms=mixed_joint_arms,
+            held_arms=held_arms,
+            arm_motions=mixed_arm_motions,
+            **policy_kwargs,
         )
         if record.get("preview_route"):
             arguments["via"] = record["preview_route"][:-1]
@@ -718,7 +785,9 @@ class IntentController:
                 arguments["via"] = None
                 partial_waypoint = True
         fraction = 1.
-        if joint_goal_seed is None and result.get("planned_path") == "joint":
+        if joint_goal_seed is None and (
+            result.get("planned_path") == "joint" or mixed_joint_arms
+        ):
             joint_goal_seed = result.get("goal_joints")
         # A timing estimate is not a reason to do nothing. Fit a maximal resting
         # prefix of the same route within `available` via bracketed search.
@@ -728,7 +797,9 @@ class IntentController:
             def _prefix_goals(frac):
                 goals = {}
                 for arm, goal in active_goal_matrix.items():
-                    if joint_goal_seed is not None:
+                    if joint_goal_seed is not None and (
+                        result.get("planned_path") == "joint" or arm in mixed_joint_arms
+                    ):
                         q0 = np.asarray(snap["joints"][arm], float)
                         q1 = np.asarray(joint_goal_seed[arm], float)
                         goals[arm] = tools._pose_of(arm, q0 + frac * (q1 - q0))
@@ -875,12 +946,16 @@ class IntentController:
               and (plan.get("trajectory") or {}).get("joint_path_simplification_tolerance_rad", 0.0) < 0.015):
             try:
                 orig_input_segs = (plan.get("trajectory") or {}).get("input_segments")
+                line_only_arms = tuple(a for a in kin.ARMS if a not in mixed_joint_arms)
                 fast_ways, fast_traj = trajectory.parameterize(
                     snap["joints"], [w["joints"] for w in plan["ways"]],
                     plan["clock"], record["policy"]["motion"],
                     max_actions=available,
                     check=lambda joints: trajectory.check_joints(joints, start=snap["joints"]),
-                    line_tolerance_m=.003, _simplify_tolerance=.015,
+                    line_tolerance_m=.003 if line_only_arms else None,
+                    arm_profiles=mixed_arm_motions,
+                    line_arms=line_only_arms,
+                    _simplify_tolerance=.015,
                 )
                 if orig_input_segs is not None:
                     fast_traj["input_segments"] = orig_input_segs

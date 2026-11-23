@@ -852,6 +852,8 @@ def best_solution(
 
     _check_arm(arm)
     cur = np.array(current, dtype=float)
+    lo_arr = np.array([lim[0] for lim in JOINT_LIMITS], dtype=float)
+    hi_arr = np.array([lim[1] for lim in JOINT_LIMITS], dtype=float)
     seeds = [cur]
     for d in (math.pi, -math.pi):
         s = cur.copy()
@@ -864,9 +866,23 @@ def best_solution(
                 s = cur.copy()
                 s[5] = q6_seed
                 seeds.append(s)
+    # Same-shoulder/elbow wrist-reorientation seeds prevent large (>90 deg)
+    # posture turns from falling out of local DLS into elbow-flip zero seeds.
+    q6_flip = cur[5] + (math.pi if cur[5] <= 0.0 else -math.pi)
+    for q4_s, q5_s, q6_s in (
+        (0.0, 0.0, cur[5]),
+        (0.85, 0.85, cur[5]),
+        (-0.85, 0.85, cur[5]),
+        (0.85, -0.85, cur[5]),
+        (-0.85, -0.85, cur[5]),
+        (-cur[3], -cur[4], q6_flip),
+    ):
+        s = cur.copy()
+        s[3], s[4], s[5] = q4_s, q5_s, q6_s
+        seeds.append(np.clip(s, lo_arr, hi_arr))
     seeds.extend(np.array(s, dtype=float) for s in extra_seeds)
     rng = np.random.default_rng(0)
-    seeds.extend(cur + rng.normal(0.0, 0.6, size=6) for _ in range(6))
+    seeds.extend(np.clip(cur + rng.normal(0.0, 0.6, size=6), lo_arr, hi_arr) for _ in range(6))
 
     targets = [target]
     if jaw_symmetry:
@@ -907,7 +923,10 @@ def best_solution(
         weights = np.array([2.0, 2.0, 1.5, 1.0, 1.0, 0.5])
 
         def _score(r: IKResult) -> tuple[bool, bool, float]:
-            travel = float(np.sum(weights * np.abs(np.array(r.q) - cur)))
+            dq = np.abs(np.array(r.q) - cur)
+            travel = float(np.sum(weights * dq))
+            max_body_dq = float(np.max(dq[:5]))
+            branch_flip_pen = 4.0 if float(np.max(dq[:3])) > 1.5 else 0.0
             exposure = (
                 housing_exposure_penalty(arm, r.q, other_arm_q)
                 if other_arm_q is not None
@@ -922,7 +941,11 @@ def best_solution(
                 infeasible = False
                 tight = False
                 twist_pen = 0.0
-            return (infeasible, tight, travel + 10.0 * exposure + twist_pen)
+            return (
+                infeasible,
+                tight,
+                travel + 2.0 * max_body_dq + branch_flip_pen + 10.0 * exposure + twist_pen,
+            )
 
         return min(good, key=_score)
     return min(

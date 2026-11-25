@@ -26,6 +26,8 @@ from ._env import setting
 from .evidence import EvidenceLedger
 
 DEFAULT_VALEN_URL = "http://127.0.0.1:18001/predict"
+DEFAULT_JOYAI_URL = "http://127.0.0.1:18002/trigger"
+MONITOR_BACKENDS = ("valen", "joyai")
 
 
 class SupervisionPause(BaseException):
@@ -40,10 +42,13 @@ class MonitorConfig:
     threshold: float = 0.8
     unknown_limit: int = 2
     max_actions: int = 8
+    backend: str = "valen"
 
     def __post_init__(self):
         if self.mode not in ("off", "shadow", "pause"):
             raise ValueError("monitor mode must be off, shadow or pause")
+        if self.backend not in MONITOR_BACKENDS:
+            raise ValueError("monitor backend must be valen or joyai")
         if self.mode != "off" and not self.url:
             raise ValueError("monitoring requires --valen-url")
         if self.url:
@@ -73,9 +78,15 @@ def add_monitor_arguments(parser: argparse.ArgumentParser) -> None:
         help="optional visual supervision for cells (default: off)",
     )
     parser.add_argument(
-        "--valen-url", default=setting("VALEN_URL", DEFAULT_VALEN_URL),
-        help=f"Valen /predict service (default: $CODEASPOLICY_VALEN_URL or {DEFAULT_VALEN_URL}; "
-             "shared image filesystem required)",
+        "--monitor-backend",
+        choices=MONITOR_BACKENDS,
+        default=setting("MONITOR_BACKEND", "valen"),
+        help="visual trigger backend: valen (/predict VQA) or joyai (proactive /trigger stream)",
+    )
+    parser.add_argument(
+        "--valen-url", default=None,
+        help=f"Valen /predict or JoyAI /trigger service (default: $CODEASPOLICY_VALEN_URL or "
+             f"{DEFAULT_VALEN_URL}; shared image filesystem required)",
     )
     parser.add_argument("--monitor-timeout-s", type=float, default=30.0)
     parser.add_argument("--monitor-threshold", type=float, default=0.8)
@@ -87,13 +98,23 @@ def monitor_config(args: argparse.Namespace) -> MonitorConfig:
     mode = args.monitor_mode if args.monitor_mode is not None else "off"
     if mode != "off" and args.arm != "cells":
         raise ValueError("Visual supervision currently supports only --arm cells")
+    backend = getattr(args, "monitor_backend", None) or setting("MONITOR_BACKEND", "valen")
+    if mode == "off":
+        resolved_url = None
+    elif args.valen_url:
+        resolved_url = args.valen_url
+    elif backend == "joyai":
+        resolved_url = setting("JOYAI_URL", setting("VALEN_URL", DEFAULT_JOYAI_URL))
+    else:
+        resolved_url = setting("VALEN_URL", DEFAULT_VALEN_URL)
     return MonitorConfig(
         mode,
-        args.valen_url if mode != "off" else None,
+        resolved_url,
         args.monitor_timeout_s,
         args.monitor_threshold,
         args.monitor_unknown_limit,
         args.monitor_max_actions,
+        backend=backend,
     )
 
 
@@ -187,10 +208,11 @@ def _rule(value: Any, facts: dict) -> dict:
 
 
 class VisualSupervisor:
-    def __init__(self, config: MonitorConfig, directory: Path, client=None):
+    def __init__(self, config: MonitorConfig, directory: Path, client=None, *, joyai_client=None):
         if config.mode == "off":
             raise ValueError("Do not instantiate a disabled supervisor")
         self.config, self.client = config, client or ValenClient(config)
+        self._joyai_client = joyai_client
         self.directory = Path(directory).resolve()
         self.directory.mkdir(parents=True, exist_ok=True)
         self.run_id = uuid.uuid4().hex
@@ -207,7 +229,15 @@ class VisualSupervisor:
         # into hard prerequisites. New known evidence can rearm a notification.
         self._reviewed_unknowns = {}
         self._reviewed_rules = set()
+        self._reviewed_joyai = set()
         self.begin_cell(0)
+
+    def _get_joyai_client(self):
+        if self._joyai_client is None:
+            from .joyai_trigger import JoyAIClient
+
+            self._joyai_client = JoyAIClient(self.config.url, timeout_s=self.config.timeout_s)
+        return self._joyai_client
 
     def begin_cell(self, cell: int) -> None:
         self.cell = cell
@@ -222,15 +252,26 @@ class VisualSupervisor:
         self.verifications = 0
 
     def watch(self, phase, facts=None, *, alerts=(), critical=None, completion=None,
-              requires=None, invalidates=None, invariants=None):
+              requires=None, invalidates=None, invariants=None,
+              proactive: bool | str = False, done_when: str | None = None):
         """Declare checks for the following primitives; changing phase clears evidence windows."""
         if self.paused:
             raise SupervisionPause(self.paused)
         self.contract = None  # malformed replacements cannot leave old rules active
         if not isinstance(phase, str) or not 1 <= len(phase) <= 200:
             raise ValueError("phase must contain 1..200 characters")
+        if not isinstance(proactive, (bool, str)):
+            raise ValueError("proactive must be a boolean or instruction string")
+        if isinstance(proactive, str) and not 1 <= len(proactive.strip()) <= 500:
+            raise ValueError("proactive instruction string must contain 1..500 characters")
+        if done_when is not None and (not isinstance(done_when, str) or not 1 <= len(done_when.strip()) <= 500):
+            raise ValueError("done_when must contain 1..500 characters")
+        proactive_enabled = bool(proactive) or (
+            self.config.backend == "joyai" and facts is None and not invariants
+        )
+        proactive_note = proactive.strip() if isinstance(proactive, str) else None
         if facts is None:
-            if not invariants:
+            if not invariants and not proactive_enabled:
                 raise ValueError("watch requires facts or invariants (or both)")
             facts = {}
         else:
@@ -255,9 +296,16 @@ class VisualSupervisor:
                 raise ValueError("Each invariant must be a callable or ConstraintCheck")
         if not isinstance(alerts, (list, tuple)) or len(alerts) > 8:
             raise ValueError("alerts must contain at most eight rules")
-        rules = [_rule(rule, facts) for rule in alerts]
-        if len({r["name"] for r in rules}) != len(rules):
-            raise ValueError("Alert names must be distinct")
+        proactive_alerts: list[str] = []
+        if proactive_enabled and not facts and all(isinstance(a, str) for a in alerts):
+            if any(not 1 <= len(a.strip()) <= 200 for a in alerts):
+                raise ValueError("Proactive alert strings must contain 1..200 characters")
+            proactive_alerts = [a.strip() for a in alerts]
+            rules = []
+        else:
+            rules = [_rule(rule, facts) for rule in alerts]
+            if len({r["name"] for r in rules}) != len(rules):
+                raise ValueError("Alert names must be distinct")
         critical = [] if critical is None else critical
         if not isinstance(critical, (list, tuple)) or any(
             not isinstance(k, str) or k not in facts for k in critical
@@ -275,6 +323,10 @@ class VisualSupervisor:
                 requires={key: gate["expected"] for key, gate in
                           self.ledger.requirements.get(phase, {}).items()},
                 invalidates=invalidates,
+                proactive=proactive_enabled,
+                proactive_note=proactive_note,
+                proactive_alerts=proactive_alerts,
+                done_when=done_when.strip() if isinstance(done_when, str) else None,
             )
         )
         self.contract["invariants"] = invs
@@ -409,11 +461,18 @@ class VisualSupervisor:
         if self.paused:
             raise SupervisionPause(self.paused)
         if self.contract is None:
-            if self.config.mode == "pause":
-                self.paused = "missing_contract"
-            self._record(dict(cell=self.cell, tool=tool, event="missing_contract"))
-            self._interrupt("missing_contract: call watch before motion")
-            return
+            if self.config.backend == "joyai":
+                # JoyAI proactive streaming requires no pre-declared VQA facts; auto-bind
+                # a default streaming contract when the cell omitted an explicit watch().
+                task_text = getattr(robo, "task", None) if robo is not None else None
+                auto_phase = f"{tool} ({task_text})" if task_text else f"execute {tool}"
+                self.watch(auto_phase[:200], proactive=True)
+            else:
+                if self.config.mode == "pause":
+                    self.paused = "missing_contract"
+                self._record(dict(cell=self.cell, tool=tool, event="missing_contract"))
+                self._interrupt("missing_contract: call watch before motion")
+                return
         if robo is not None:
             self._evaluate_invariants(robo, stage="before_action", tool=tool)
         if robo is not None and self.last_endpoint is not None:
@@ -566,6 +625,9 @@ class VisualSupervisor:
         # Evaluate invariants after action completes
         invariant_report = self._evaluate_invariants(robo, stage="after_action", tool=tool)
         if self.contract and not self.contract.get("facts"):
+            if self.contract.get("proactive"):
+                self._evaluate_proactive(robo, report, prefix, steps_before=steps_before)
+                return
             # Pure invariant supervision: no Valen VQA questions to evaluate
             self.paused = None
             triggers = ["action_budget_review"] if self.actions >= self.config.max_actions else []
@@ -603,7 +665,10 @@ class VisualSupervisor:
         report = dict(cell=self.cell, sequence=self.sequence, tool="verify",
                       contract=self._contract_record(), mode=self.config.mode,
                       verification_calls=self.verifications, read_only=True)
-        self._evaluate(robo, report, prefix, observation_id=observation_id, strict=True)
+        if self.contract.get("proactive") and not self.contract.get("facts"):
+            self._evaluate_proactive(robo, report, prefix, observation_id=observation_id, strict=True)
+        else:
+            self._evaluate(robo, report, prefix, observation_id=observation_id, strict=True)
         return copy.deepcopy(report)
 
     def check_constraints(self, *checks, pause_on_violation: bool = True) -> dict:
@@ -787,6 +852,123 @@ class VisualSupervisor:
             detail = report.get("error") or ", ".join(report.get("triggers", []))
             self._interrupt(report["event"] + ": " + detail)
 
+    def _evaluate_proactive(self, robo, report, prefix, *, steps_before=None,
+                            observation_id=None, strict=False):
+        """Stream endpoint frames to JoyAI-VL-Interaction (/trigger) for proactive review."""
+        started = time.perf_counter()
+        self.evidence = []
+        self.evidence_cameras = []
+        if self.config.mode == "pause":
+            self.paused = "monitor_pending"
+        try:
+            scope = (robo._verification_scope() if hasattr(robo, "_verification_scope")
+                     else nullcontext())
+            if strict and not hasattr(robo, "_verification_scope"):
+                raise ValueError("Robot does not provide a read-only verification scope")
+            with scope:
+                current, trusted = self._capture(robo, prefix, observation_id, strict=strict)
+                report["observation"] = current
+                endpoint = (robo._backend.env_steps(), getattr(robo, "_action_revision", None))
+                alert_notes = list(self.contract.get("proactive_alerts") or [])
+                if self.contract.get("proactive_note"):
+                    alert_notes.append(self.contract["proactive_note"])
+                packet = dict(
+                    session_id=self.run_id,
+                    phase=self.contract["phase"],
+                    task=getattr(robo, "task", None),
+                    step_id=current.get("step_id"),
+                    timestamp_s=current.get("captured_at"),
+                    alerts=alert_notes,
+                    done_when=self.contract.get("done_when"),
+                    images=[
+                        dict(camera=img["camera"], path=img["path"])
+                        for img in current["images"]
+                    ],
+                )
+                Path(f"{prefix}-trigger-request.json").write_text(
+                    json.dumps(packet, allow_nan=False), encoding="utf-8"
+                )
+                decision = self._get_joyai_client().trigger(packet)
+                if time.perf_counter() - started > self.config.timeout_s:
+                    raise TimeoutError("Visual trigger exceeded the monitor time budget")
+                if not isinstance(decision, dict) or decision.get("action") not in (
+                    "silence", "response", "delegate"
+                ):
+                    raise ValueError("JoyAI trigger must return action in {silence, response, delegate}")
+                Path(f"{prefix}-trigger-response.json").write_text(
+                    json.dumps(decision, allow_nan=False), encoding="utf-8"
+                )
+                if (robo._backend.env_steps(), getattr(robo, "_action_revision", None)) != endpoint:
+                    raise ValueError("Scene changed during visual observation; evidence is stale")
+                if trusted is not None and not robo._observation_is_current(trusted):
+                    raise ValueError("Scene changed during visual observation; evidence is stale")
+            self.last_endpoint = endpoint
+            if trusted is not None:
+                self.last_source = (trusted.get("session_id"), trusted.get("source_id"))
+            self.previous = current
+            triggers = []
+            action = decision["action"]
+            msg = str(decision.get("message") or "").strip()
+            phase_key = self.contract["phase"]
+            if report.get("tool") == "wait":
+                # Intentional robo.wait() holds still; record stream output without interrupting.
+                pass
+            elif action == "silence":
+                # Silence clears prior continuous alert/delegate latches in this phase.
+                self._reviewed_joyai.discard((phase_key, "alert"))
+                self._reviewed_joyai.discard((phase_key, "delegate"))
+            elif action == "delegate":
+                query = str(decision.get("delegation_query") or msg or "inspect scene").strip()
+                sig = (phase_key, "delegate")
+                if sig not in self._reviewed_joyai:
+                    self._reviewed_joyai.add(sig)
+                    triggers.append(f"joyai_delegate:{query}")
+            elif action == "response":
+                kind = decision.get("trigger_kind") or "observation"
+                if kind == "anomaly":
+                    sig = (phase_key, "alert")
+                    if sig not in self._reviewed_joyai:
+                        self._reviewed_joyai.add(sig)
+                        triggers.append(f"joyai_alert:{msg}")
+                elif kind == "milestone" and self.contract.get("done_when"):
+                    sig = (phase_key, "milestone")
+                    if sig not in self._reviewed_joyai:
+                        self._reviewed_joyai.add(sig)
+                        triggers.append(f"joyai_milestone:{msg}")
+                else:
+                    # Benign progress commentary clears prior alert latch without pausing the cell.
+                    self._reviewed_joyai.discard((phase_key, "alert"))
+            if not strict and self.actions >= self.config.max_actions:
+                triggers.append("action_budget_review")
+            report.update(
+                joyai_decision={
+                    k: decision.get(k)
+                    for k in (
+                        "action", "normalized", "trigger_kind", "message",
+                        "delegation_query", "trigger_prob", "silence_prob", "vllm_ms",
+                    )
+                    if decision.get(k) is not None
+                },
+                blocked=self._blockers(),
+                event="review" if triggers else "clear",
+                triggers=triggers,
+            )
+        except BaseException as exc:
+            self.previous = None
+            self.ledger.invalidate(None, "monitor_error", action_id=report.get("action_id"))
+            if not isinstance(exc, Exception):
+                self._save_evidence("monitor_interrupted")
+                raise
+            report.update(event="monitor_error", error=f"{type(exc).__name__}: {exc}")
+        report["elapsed_s"] = round(time.perf_counter() - started, 4)
+        report["artifact_prefix"] = str(prefix)
+        self._save_evidence(report["event"])
+        self._record(report)
+        self.paused = None
+        if report["event"] != "clear":
+            detail = report.get("error") or ", ".join(report.get("triggers", []))
+            self._interrupt(report["event"] + ": " + detail)
+
     def _rearm_reviews(self, values: dict, novel: dict) -> None:
         """Acknowledge new evidence, never relabel a visual answer as planner approval."""
         for key, value in values.items():
@@ -849,6 +1031,20 @@ class VisualSupervisor:
 
 
 def monitor_prompt(config: MonitorConfig, *, instructions: str | None = None) -> str:
+    if config.backend == "joyai":
+        return f"""# Real-time visual interaction trigger (JoyAI-VL-Interaction)
+
+Supervision mode: {config.mode} (backend: joyai). JoyAI-VL-Interaction watches the
+synchronized camera stream across primitive endpoints and decides at each step whether
+to stay silent (`</silence>`), trigger a proactive alert/milestone (`</response> ...`),
+or delegate an ambiguous/occluded judgment back to you (`</delegation> ...`).
+Optionally declare phase-specific watch intents before motion using:
+watch(phase, proactive=True, alerts=[], done_when=None, invariants=None)
+- `phase` names what the robot is doing right now (e.g. `"seat pliers flat in upper-left recess"`).
+- `alerts` may list short anomaly descriptions (e.g. `["pliers jaw overhangs outer rim or handle perches on divider", "tool slipped"]`); `done_when` optionally states a milestone to report.
+- If a cell omits `watch(...)`, the host automatically binds a default streaming contract without raising `missing_contract`.
+- You do NOT need yes/no `facts` dictionaries or `requires` gates; JoyAI stays silent (`clear`) during normal progress and pauses (`pause` mode) or logs (`shadow` mode) only on visual anomalies (`joyai_alert`), requested milestones (`joyai_milestone`), delegation requests (`joyai_delegate`), invariant violations, or after {config.max_actions} actions in one cell.
+""" + "\n\n" + (planning_instructions("joyai") if instructions is None else instructions)
     return f"""# Optional visual review
 
 Supervision mode: {config.mode}. When facts are declared, Valen checks images after
@@ -921,11 +1117,16 @@ This checks primitive endpoints, not the intermediate trajectory inside move_to.
 """ + "\n\n" + (planning_instructions() if instructions is None else instructions)
 
 
-def planning_instructions() -> str:
-    """Canonical, packaged runtime core of the Astra–Valen planning skill."""
+def planning_instructions(backend: str = "valen") -> str:
+    """Canonical, packaged runtime core of the visual supervision planning skill."""
+    filename = (
+        "knowledge/astra_joyai_supervision.md"
+        if backend == "joyai"
+        else "knowledge/astra_valen_supervision.md"
+    )
     return (
         files(__package__ or "codeaspolicy")
-        .joinpath("knowledge/astra_valen_supervision.md")
+        .joinpath(filename)
         .read_text(encoding="utf-8")
     )
 
@@ -933,9 +1134,14 @@ def planning_instructions() -> str:
 def config_record(config: MonitorConfig, *, instructions: str | None = None) -> dict:
     record = asdict(config)
     if config.mode != "off":
-        instructions = planning_instructions() if instructions is None else instructions
+        instructions = (
+            planning_instructions(config.backend) if instructions is None else instructions
+        )
+        skill_name = (
+            "astra-joyai-supervision" if config.backend == "joyai" else "astra-valen-supervision"
+        )
         record["planning_skill"] = dict(
-            name="astra-valen-supervision", file="supervision_skill.md",
+            name=skill_name, file="supervision_skill.md",
             sha256=hashlib.sha256(instructions.encode()).hexdigest(),
         )
     return record

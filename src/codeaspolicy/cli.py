@@ -33,6 +33,8 @@ from .evaluation.rpent import parse_rpent_run
 from .evaluation.valen import add_arguments as add_valen_eval_arguments
 from .evaluation.valen import run as run_valen_eval
 from .execution import add_execution_arguments, execution_limits
+from .joyai_trigger import add_serve_arguments as add_joyai_serve_arguments
+from .joyai_trigger import run_server as run_joyai_server
 from .prompt import TaskCard, api_reference, render_prompt
 from .robots import ROBOTS, get_adapter
 from .runner import run_host
@@ -249,6 +251,7 @@ def cmd_play(args: argparse.Namespace) -> int:
         if args.arm != "cells":
             raise ValueError("Visual supervision currently supports only --arm cells")
         argv += [
+            "--monitor-backend", config.backend,
             "--valen-url", config.url,
             "--monitor-timeout-s", str(config.timeout_s),
             "--monitor-threshold", str(config.threshold),
@@ -398,6 +401,12 @@ def main(argv: list[str] | None = None) -> int:
     valen_eval = sub.add_parser("valen-eval", help="evaluate saved Valen checks without a robot")
     add_valen_eval_arguments(valen_eval)
 
+    joyai_serve = sub.add_parser(
+        "joyai-serve",
+        help="serve JoyAI-VL-Interaction /trigger and Valen-compatible /predict endpoints",
+    )
+    add_joyai_serve_arguments(joyai_serve)
+
     play = sub.add_parser("play", help="run one code-arm episode with Codex (RPent host)")
     add_monitor_arguments(play)
     add_stuck_recovery_arguments(play)
@@ -487,6 +496,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_summarize(args)
     if args.command == "valen-eval":
         return run_valen_eval(args)
+    if args.command == "joyai-serve":
+        return run_joyai_server(args)
     if args.command == "play":
         return cmd_play(args)
     if args.command == "compare":
@@ -496,3 +507,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 __all__ = ["main"]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

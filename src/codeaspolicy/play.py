@@ -601,7 +601,9 @@ def play_episode(
     if arm not in ARMS:
         raise ValueError(f"arm must be one of {ARMS}")
     monitor = monitor or MonitorConfig()
-    supervision_instructions = planning_instructions() if monitor.mode != "off" else None
+    supervision_instructions = (
+        planning_instructions(monitor.backend) if monitor.mode != "off" else None
+    )
     code_limits = code_limits or ExecutionLimits()
     if monitor.mode != "off" and arm != "cells":
         raise ValueError("Visual supervision currently supports only --arm cells")

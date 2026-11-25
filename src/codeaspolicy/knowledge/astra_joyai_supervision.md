@@ -1,0 +1,12 @@
+# Astra–JoyAI streaming trigger skill: runtime core
+
+- **Division of labor**: You (`Astra`) own 3D geometry (`stereo_elevation`, `match_cavities`, `triangulate`), kinematics (`ik`, `ik_both`, `execute_motion`), and fine guarded manipulation (`delta_grasp`, `align_feature`, `nudge`). `JoyAI-VL-Interaction` watches the live 3-camera stream (`cam_head`, `cam_left_wrist`, `cam_right_wrist`) across primitive endpoints as a lightweight real-time trigger (`</silence>` / `</response>` / `</delegation>`).
+- **Zero-boilerplate phase declarations**: Optionally call `watch(phase, alerts=[...], done_when=None)` before a phase to tell JoyAI what anomalies or seating conditions matter (e.g. `watch("seat pliers in upper-left recess", alerts=["pliers jaw overhangs outer rim or handle perches on divider", "pliers slipped from gripper"])`). If you omit `watch(...)`, the host automatically streams under an auto-phase contract without raising `missing_contract`.
+- **Uninterrupted normal execution**: Whenever JoyAI outputs `</silence>` or routine progress commentary, `event` is `"clear"` and your multi-step Python cell continues without interruption. Do NOT add `requires` gates or extra `verify()` calls for routine approach, grasp, or transport.
+- **Handling a JoyAI trigger pause (`joyai_alert`, `joyai_delegate`, `joyai_milestone`)**:
+  1. Read `last_action`, current `robo.state()`, `supervision.reports[-1]["joyai_decision"]`, and the attached 3-camera images. Earlier motions in the paused cell have already executed—do NOT replay completed motions.
+  2. Cross-check JoyAI's visual alert against gripper opening, stereo elevation, and wrist/head views:
+     - If a grasp slipped or closed empty, re-localize and re-grasp cleanly.
+     - If a placed object/tool rests on a tray rim, lip, or divider or overhangs outside its recess AABB, nudge or re-seat it flat inside the cavity before moving to the next object or calling `home("both")`.
+     - If JoyAI was overly cautious and your fresh multi-view images + measurements confirm the state is sound, proceed directly with the remaining work in the next cell.
+- **Final completion discipline**: Never treat `clear` or `joyai_milestone` as automatic benchmark success. Before `robo.home("both", open_gripper=True)` and `finish(status="success", ...)`, verify from a clean unobstructed `cam_head` view that every required object lies completely flat inside its matching target bounds with zero rim/divider overhang, and reserve enough step budget (`>= 25–30` steps) for `home("both")`.

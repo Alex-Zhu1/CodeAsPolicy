@@ -317,8 +317,10 @@ def _keep(primitives: Any, state: dict[str, Any], arm: str) -> float:
     The last command again, not the measured opening: commanding the opening a held object
     leaves takes the squeeze off (a held object was lost after the OTHER arm's motions 9.6 % of
     the time, after its own 6.1 %).  Unless the gripper is no longer where that command put it
-    (the VLA moved it in between): closed further than commanded -> keep it closed; opened
-    further -> follow it.
+    (e.g. an external VLA opened a closed gripper fully in between -> follow it).  When the
+    last command was an open (``last > 0.05``), keep ``last`` even if ``measured < last``
+    (e.g. fingers partially blocked by a slot wall while opening) so a subsequent ``KEEP``
+    motion never commands ``0.0`` (close) onto a released object.
     """
 
     measured = _opening(state, arm)
@@ -327,9 +329,9 @@ def _keep(primitives: Any, state: dict[str, Any], arm: str) -> float:
         return measured
     if last <= 0.05:  # last told to close
         return 0.0 if measured < 0.95 else measured
-    if abs(measured - last) <= 0.08:
-        return last
-    return 0.0 if measured < last else measured
+    if measured > last + 0.08:
+        return measured
+    return last
 
 
 def _spent(status: dict[str, Any]) -> bool:

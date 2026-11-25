@@ -19,7 +19,7 @@
 - `Pick.success` is heuristic: verify `Pick.left`/`Pick.right` and wrist views (`prompt=None` uses `robo.task`; no `<...>`). Switch to Coarse + Delta if Pi0.5 drifts.
 
 ## Perception
-- Take `view = robo.snapshot()` (or `refresh=True`); pass `step=view['step']` to `image` and `observation_id=view['observation_id']` to `locate`, `segment`, `back_project`, `crop_grid`, `ray_at_z`, `rays_at_z`, `match_shapes`, `triangulate`, and `camera_meta`. Check `robo.require_current(result)`; motion invalidates currentness.
+- Take `view = robo.snapshot()` (or `refresh=True`); pass `step=view['step']` to `image` and `observation_id=view['observation_id']` to `locate`, `segment`, `back_project`, `crop_grid`, `ray_at_z`, `rays_at_z`, `match_shapes`, `stereo_elevation`, `match_cavities`, `triangulate`, and `camera_meta`. Check `robo.require_current(result)`; motion invalidates currentness.
 - Three 640x480 views: `cam_head` (global) and `cam_left_wrist` / `cam_right_wrist` (close-up). Pixels are `(row, col)` (0,0 top-left).
 - `locate(text, camera)` uses SAM3 + depth for 3D `center_xyz`, `top_z`, footprint, and `grasp_yaw` (verify mask vs image; handles/occlusion shift footprint). `segment` + `back_project` measure pixels.
 - For tight features or after any tip/drop, inspect `display(robo.crop_grid(...))` and prefer two-view `triangulate` (`miss_m < 0.005` m) over single-view `ray_at_z` (pass true `z = z_support + h`, never stale height). Clear obstructing arms and re-observe after contact.

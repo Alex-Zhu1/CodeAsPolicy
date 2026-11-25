@@ -50,6 +50,9 @@ from .robodojo import (
     RobodojoRobot,
     Segment,
     ShapeMatch,
+    ElevationMap,
+    CavityMatch,
+    CavityFit,
     State,
     TriangulatedPoint,
     ViewSolution,
@@ -136,6 +139,9 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         PlanePoint,
         PlaneCloud,
         ShapeMatch,
+        ElevationMap,
+        CavityMatch,
+        CavityFit,
         TriangulatedPoint,
         PixelPoint,
         IKSolution,
@@ -152,7 +158,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             "    one pixel.",
             "``camera_meta`` derives calibrated intrinsics and extrinsics; inspect\n"
             "    ``image`` / ``crop_grid`` to find ``(row, col)`` features or masks, then map them\n"
-            "    into 3D with ``ray_at_z`` / ``rays_at_z`` / ``match_shapes`` on a known plane or ``triangulate`` /\n"
+            "    into 3D with ``ray_at_z`` / ``rays_at_z`` / ``match_shapes`` on a known plane, ``stereo_elevation`` /\n"
+            "    ``match_cavities`` for recess height maps, or ``triangulate`` /\n"
             "    ``observe_object`` across two views: it takes two views to measure an\n"
             "    unknown height.",
         ),
@@ -332,6 +339,9 @@ __all__ = [
     "RobodojoOfficialColourRobot",
     "SeenPoint",
     "ShapeMatch",
+    "ElevationMap",
+    "CavityMatch",
+    "CavityFit",
     "TriangulatedPoint",
     "ViewSolution",
     "Wait",

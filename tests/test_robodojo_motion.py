@@ -348,6 +348,27 @@ def test_grip_opens_part_way_and_keep_holds_that_opening(sim):
     assert "error" in tools.grip(prims, "right", -1, opening="wide")
 
 
+def test_keep_after_obstructed_open_never_recloses(sim):
+    env, prims, start = sim
+    # Simulate an OPEN command inside a tight slot whose fingers stall partway open at 0.59.
+    tools.grip(prims, "right", 1)
+    tools.grip(prims, "right", -1)
+    assert prims._grip_commands["right"] == pytest.approx(1.0)
+    env.grip["right"] = 0.59
+    before = len(env.actions)
+    assert tools.move_pose(prims, start, [0.25, -0.15, 0.92], arm="right", pitch=90)["reached"]
+    cmds = [a["right_ee_joint_state"][0] for a in env.actions[before:]]
+    assert cmds and all(c == pytest.approx(1.0) for c in cmds)
+
+    # Partial open (0.5) obstructed at 0.30 also retains 0.5 (never slams to 0.0).
+    tools.grip(prims, "right", -1, opening=0.5)
+    env.grip["right"] = 0.30
+    before2 = len(env.actions)
+    assert tools.move_pose(prims, start, [0.25, -0.15, 0.95], arm="right", path="line")["reached"]
+    cmds2 = [a["right_ee_joint_state"][0] for a in env.actions[before2:]]
+    assert cmds2 and all(c == pytest.approx(0.5) for c in cmds2)
+
+
 def test_grip_runs_a_full_stroke_and_reports_what_it_holds(sim):
     env, prims, _start = sim
     env.joints["left"] = [0.1, 0.2, 0.3, 0.0, 0.0, 0.0]

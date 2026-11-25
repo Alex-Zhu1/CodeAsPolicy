@@ -3165,10 +3165,10 @@ def _delta_grasp_both(
         a_stalled = False if not need_app_arm[a] else bool(a_info.get("stalled"))
         end_seated = False
         end_table_seated = False
-        if (
-            not a_reached
-            and not a_stalled
-            and app_stop_reason in (None, "final_target_not_reached", "contact_or_stall")
+        stall_table_seated = False
+        if not a_reached and (
+            a_stalled
+            or app_stop_reason in (None, "final_target_not_reached", "contact_or_stall")
         ):
             q_app = motion._joints(state_cur, a)
             fr_app = kin.frames(a, q_app)
@@ -3181,17 +3181,22 @@ def _delta_grasp_both(
             perp_err = float(
                 np.linalg.norm(rem_app - float(np.dot(rem_app, c["u_axis"])) * c["u_axis"])
             )
-            end_seated = (
-                ax_err <= max(0.012, c["overdrive_f"] + 0.010)
-                and perp_err <= c["tol_f"] + 0.002
-            )
-            end_table_seated = (
+            near_depth = ax_err <= max(0.012, c["overdrive_f"] + 0.010)
+            at_table_height = (
                 c["contact_table"]
                 and c["u_axis"][2] < -0.3
                 and tip_z <= kin.TABLE_Z + 0.020
-                and end_seated
             )
-        tcs = bool(c["contact_table"] and (a_stalled or end_table_seated))
+            if a_stalled:
+                stall_table_seated = (
+                    at_table_height
+                    and near_depth
+                    and perp_err <= c["tol_f"] + 0.005
+                )
+            else:
+                end_seated = near_depth and perp_err <= c["tol_f"] + 0.002
+                end_table_seated = at_table_height and end_seated
+        tcs = bool(c["contact_table"] and (stall_table_seated or end_table_seated))
         arm_rep[a]["table_contact_stalled"] = tcs
         seated_ok[a] = bool(a_reached or tcs or end_seated)
         unplanned_stall[a] = bool(a_stalled and not tcs)
@@ -4011,10 +4016,9 @@ def delta_grasp(
     result["approach_steps_used"] = approach_steps
     end_of_stroke_seated = False
     end_of_stroke_table_seated = False
-    if (
-        not approach_reached
-        and not approach_stalled
-        and approach_stop_reason == "final_target_not_reached"
+    stall_table_seated = False
+    if not approach_reached and (
+        approach_stalled or approach_stop_reason == "final_target_not_reached"
     ):
         q_after_app = motion._joints(state_cur, arm)
         fr_after_app = kin.frames(arm, q_after_app)
@@ -4025,17 +4029,22 @@ def delta_grasp(
         rem_after_app = desired_tcp - tcp_after_app
         axial_err_after = abs(float(np.dot(rem_after_app, u_axis)))
         perp_err_after = float(np.linalg.norm(rem_after_app - float(np.dot(rem_after_app, u_axis)) * u_axis))
-        end_of_stroke_seated = (
-            axial_err_after <= max(0.012, overdrive_f + 0.010)
-            and perp_err_after <= tol_f + 0.002
-        )
-        end_of_stroke_table_seated = (
+        near_depth = axial_err_after <= max(0.012, overdrive_f + 0.010)
+        at_table_height = (
             contact_table
             and u_axis[2] < -0.3
             and tip_after_z <= kin.TABLE_Z + 0.020
-            and end_of_stroke_seated
         )
-    table_contact_stalled = bool(contact_table and (approach_stalled or end_of_stroke_table_seated))
+        if approach_stalled:
+            stall_table_seated = (
+                at_table_height
+                and near_depth
+                and perp_err_after <= tol_f + 0.005
+            )
+        else:
+            end_of_stroke_seated = near_depth and perp_err_after <= tol_f + 0.002
+            end_of_stroke_table_seated = at_table_height and end_of_stroke_seated
+    table_contact_stalled = bool(contact_table and (stall_table_seated or end_of_stroke_table_seated))
     result["table_contact_stalled"] = table_contact_stalled
 
     if not approach_reached and not table_contact_stalled and not end_of_stroke_seated:

@@ -423,6 +423,7 @@ def test_no_sam_primitive_set_refusal_and_host_sam3_bypass(monkeypatch, tmp_path
     prompt = build_prompt("cells", card, budget_s=900, max_programs=None, primitives="no-sam")
     assert "robo.triangulate(" in prompt and "robo.crop_grid(" in prompt
     assert "robo.rays_at_z(" in prompt and "robo.match_shapes(" in prompt
+    assert "robo.stereo_elevation(" in prompt and "robo.match_cavities(" in prompt
     assert "robo.locate(" not in prompt and "SAM3" not in prompt
     _ = render_prompt(card, budget_s=900, primitives="no-sam")
 

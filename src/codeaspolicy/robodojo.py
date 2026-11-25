@@ -441,6 +441,108 @@ class ShapeMatch(PerceptionResult):
 
 
 @dataclass(frozen=True, repr=False)
+class ElevationMap(PerceptionResult):
+    """Outcome of ``stereo_elevation``: ``z`` (H×W m) & ``known`` mask on ``grid_m`` grid (``.at(x,y)``, ``.below(z)``, ``.above(z)``, ``.xy(r,c)``, ``.cell(x,y)``)."""
+
+    z: Any
+    known: Any
+    x0: float
+    y0: float
+    grid_m: float
+    method: str
+    views: tuple[tuple[str, str], ...]
+    provenance: dict[str, Any] | None = None
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        """Grid ``(H, W)``."""
+        return tuple(self.z.shape)  # type: ignore[return-value]
+
+    @property
+    def region(self) -> tuple[float, float, float, float]:
+        """World ``(x0, x1, y0, y1)`` m."""
+        h, w = self.z.shape
+        return (self.x0, self.x0 + (w - 1) * self.grid_m, self.y0, self.y0 + (h - 1) * self.grid_m)
+
+    def cell(self, x: float, y: float) -> tuple[int, int]:
+        """Grid ``(row, col)`` of world ``(x, y)``; raises outside the map."""
+        r = int(math.floor((float(y) - self.y0) / self.grid_m + 0.5))
+        c = int(math.floor((float(x) - self.x0) / self.grid_m + 0.5))
+        h, w = self.z.shape
+        if not (0 <= r < h and 0 <= c < w):
+            raise ValueError(f"({x:.4f}, {y:.4f}) lies outside the elevation map {self.region}")
+        return r, c
+
+    def xy(self, row: float, col: float) -> tuple[float, float]:
+        """World ``(x, y)`` of grid cell ``(row, col)``."""
+        return (self.x0 + float(col) * self.grid_m, self.y0 + float(row) * self.grid_m)
+
+    def at(self, x: float, y: float) -> float | None:
+        """Height (m) at world ``(x, y)``, None where no two views saw the surface."""
+        r, c = self.cell(x, y)
+        return float(self.z[r, c]) if bool(self.known[r, c]) else None
+
+    def below(self, z: float) -> Any:
+        """Bool mask of known cells lower than ``z`` (recesses)."""
+        return (self.z < float(z)) & self.known
+
+    def above(self, z: float) -> Any:
+        """Bool mask of known cells at or above ``z`` (walls, islands, objects)."""
+        return (self.z >= float(z)) & self.known
+
+    def __repr__(self) -> str:
+        import numpy as np
+
+        k = np.asarray(self.known, dtype=bool)
+        zr = (float(np.percentile(self.z[k], 5)), float(np.percentile(self.z[k], 95))) if k.any() else None
+        return (
+            f"ElevationMap(shape={self.shape}, region={tuple(round(v, 4) for v in self.region)}, "
+            f"grid_m={self.grid_m}, method={self.method!r}, views={len(self.views)}, "
+            f"known={float(k.mean()):.3f}, z_p5_p95={None if zr is None else tuple(round(v, 4) for v in zr)})"
+        )
+
+
+@dataclass(frozen=True, repr=False)
+class CavityFit(PerceptionResult):
+    """One placement in ``CavityMatch``: move ``source_center_xyz`` to ``center_xyz`` by ``delta_xy_m``/``delta_yaw_deg`` (``.map_point(xyz)``; ``alternatives`` runner-ups)."""
+
+    name: str
+    center_xyz: tuple[float, float, float]
+    source_center_xyz: tuple[float, float, float]
+    delta_xy_m: tuple[float, float]
+    delta_yaw_deg: float
+    score: float
+    clearance: float
+    wall_hug: float
+    alternatives: tuple[tuple[float, float, float, float], ...] = ()
+    provenance: dict[str, Any] | None = None
+
+    def map_point(self, xyz: Sequence[float]) -> tuple[float, float, float]:
+        """Map a world point on the source object (e.g. its grasp point) into the fitted cavity pose (z unchanged)."""
+        px, py, pz = _floats(xyz, 3, "xyz")
+        sx, sy, _ = self.source_center_xyz
+        tx, ty, _ = self.center_xyz
+        rad = math.radians(self.delta_yaw_deg)
+        c_r, s_r = math.cos(rad), math.sin(rad)
+        return (tx + c_r * (px - sx) - s_r * (py - sy), ty + s_r * (px - sx) + c_r * (py - sy), pz)
+
+
+@dataclass(frozen=True, repr=False)
+class CavityMatch(PerceptionResult):
+    """Outcome of ``match_cavities``: ``fits[name]`` (also ``m[name]``), ``split_z``, ``margin``, ``ambiguous``."""
+
+    fits: dict[str, CavityFit]
+    split_z: float
+    joint_score: float
+    margin: float | None
+    ambiguous: bool
+    provenance: dict[str, Any] | None = None
+
+    def __getitem__(self, name: str) -> CavityFit:
+        return self.fits[name]
+
+
+@dataclass(frozen=True, repr=False)
 class TriangulatedPoint(PerceptionResult):
     """Outcome of ``triangulate``: 3D midpoint ``xyz`` (m), ray skew ``miss_m`` (<0.005 m typical), ``depths_m``."""
 
@@ -808,6 +910,9 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         PlanePoint,
         PlaneCloud,
         ShapeMatch,
+        ElevationMap,
+        CavityMatch,
+        CavityFit,
         TriangulatedPoint,
         PixelPoint,
         IKSolution,
@@ -900,7 +1005,8 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
             "    one pixel.",
             "``camera_meta`` gives calibrated intrinsics and extrinsics; inspect\n"
             "    ``image`` / ``crop_grid`` to find ``(row, col)`` features or masks, then map them\n"
-            "    into 3D with ``ray_at_z`` / ``rays_at_z`` / ``match_shapes`` on a known plane or ``triangulate`` /\n"
+            "    into 3D with ``ray_at_z`` / ``rays_at_z`` / ``match_shapes`` on a known plane, ``stereo_elevation`` /\n"
+            "    ``match_cavities`` for recess height maps, or ``triangulate`` /\n"
             "    ``observe_object`` across two views.",
         ),
         (
@@ -1556,6 +1662,265 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
             delta_xy_m=data["delta_xy_m"],
             delta_yaw_deg=data["delta_yaw_deg"],
             rms_error_m=data["rms_error_m"],
+            provenance=provenance,
+        )
+
+    def stereo_elevation(
+        self,
+        views: Sequence[Any],
+        region: Sequence[float],
+        *,
+        camera: str = "cam_right_wrist",
+        z_range: Sequence[float] = (0.765, 0.83),
+        grid_m: float = 0.002,
+        method: str = "plane_sweep",
+        exclude_robot: bool = True,
+    ) -> ElevationMap:
+        """0-step stereo height map ``z(x, y)`` over ``(x_min, x_max, y_min, y_max)`` from >= 2 views (``obs_id``/``snapshot()``/``(cam, obs_id)``); ``method='plane_sweep'|'sgbm'`` (best: near-nadir wrist, 4-5 cm steps)."""
+        import numpy as np
+
+        from .hosts import robodojo_sight as sight
+        from .hosts import robodojo_stereo as stereo
+
+        if not self._supports_observation_snapshots:
+            raise NotImplementedError("stereo_elevation needs source-bound snapshots (robo.snapshot())")
+        default_cam = _camera(camera, self.CAMERAS)
+        pairs: list[tuple[str, str]] = []
+        for item in views:
+            if isinstance(item, str):
+                pairs.append((default_cam, item))
+            elif isinstance(item, Mapping) and isinstance(item.get("observation_id"), str):
+                pairs.append((default_cam, item["observation_id"]))
+            elif isinstance(item, (tuple, list)) and len(item) == 2:
+                cam_i = _camera(item[0], self.CAMERAS)
+                obs_i = (
+                    item[1]
+                    if isinstance(item[1], str)
+                    else item[1].get("observation_id")
+                    if isinstance(item[1], Mapping)
+                    else None
+                )
+                if not isinstance(obs_i, str) or not obs_i:
+                    raise ValueError(
+                        "views tuple must be (camera, observation_id_or_snapshot), "
+                        f"got {item!r}"
+                    )
+                pairs.append((cam_i, obs_i))
+            else:
+                raise ValueError(
+                    "views must hold observation_id strings, robo.snapshot() dicts or "
+                    f"(camera, observation_id) pairs, got {item!r}"
+                )
+        if len(set(pairs)) != len(pairs):
+            raise ValueError("views must be distinct (camera, observation_id) pairs")
+        if method not in ("plane_sweep", "sgbm"):
+            raise ValueError("method must be 'plane_sweep' or 'sgbm'")
+        if method == "plane_sweep" and len(pairs) < 2:
+            raise ValueError("plane_sweep needs at least two views")
+        if method == "sgbm" and len(pairs) != 2:
+            raise ValueError("sgbm needs exactly two views")
+        if len(pairs) > 8:
+            raise ValueError("at most 8 views")
+        box = _floats(region, 4, "region")
+        zr = _floats(z_range, 2, "z_range")
+        if not zr[1] > zr[0]:
+            raise ValueError(f"z_range must be (low, high) with high > low, got {z_range!r}")
+        grid_f = _floats((grid_m,), 1, "grid_m")[0]
+        if type(exclude_robot) is not bool:
+            raise ValueError(f"exclude_robot must be bool, got {exclude_robot!r}")
+        stereo.make_grid(box, grid_f)  # validates the region before any image is read
+        # Bind provenance to the newest observation among the supplied views.
+        bind_obs_id = pairs[-1][1]
+        best_step = -1
+        for _, oid in pairs:
+            rec = self._observations.get(oid) if hasattr(self, "_observations") else None
+            if isinstance(rec, Mapping) and int(rec.get("step", -1)) >= best_step:
+                best_step = int(rec.get("step", -1))
+                bind_obs_id = oid
+        kwargs: dict[str, Any] = {
+            "views": [list(p) for p in pairs],
+            "region": list(box),
+            "z_range": list(zr),
+            "grid_m": grid_f,
+            "method": method,
+            "exclude_robot": exclude_robot,
+        }
+        grid_arrays: dict[str, Any] = {}
+
+        def compute(source: dict[str, Any] | None) -> tuple[dict[str, Any], dict[str, Any]]:
+            inputs = []
+            calibration: dict[str, Any] = {}
+            positions = []
+            for cam, obs_id in pairs:
+                snap = self._perception_snapshot(obs_id)
+                view, cal = self._camera_view("stereo_elevation", cam, observation_id=obs_id)
+                img = np.asarray(self.image(cam, step=int(snap["step"])), dtype=np.uint8)
+                if img.shape[:2] != view.shape:
+                    raise ToolError("stereo_elevation", f"{cam} image {img.shape} does not match calibration")
+                rob = None
+                if exclude_robot:
+                    st = self._snapshot_robot_state_dict(snap)
+                    if st is not None:
+                        own = "left" if cam == "cam_left_wrist" else "right" if cam == "cam_right_wrist" else None
+                        rob = sight.robot_pixels(view, st, own=own, between=False)
+                inputs.append((img, view, rob))
+                positions.append(np.asarray(view.pos, dtype=np.float64))
+                if cal is not None:
+                    calibration[f"{cam}@{obs_id}"] = cal
+            spread = max(
+                float(np.linalg.norm(a - b)) for a in positions for b in positions
+            )
+            if spread < 0.02:
+                raise ToolError("stereo_elevation", "camera positions are < 2 cm apart: no stereo baseline")
+            try:
+                if method == "sgbm":
+                    out = stereo.elevation_sgbm(inputs[0], inputs[1], box, z_range=zr, grid_m=grid_f)
+                else:
+                    out = stereo.elevation_plane_sweep(inputs, box, z_range=zr, grid_m=grid_f)
+            except ValueError as exc:
+                raise ToolError("stereo_elevation", str(exc)) from exc
+            grid_arrays["z"] = out["z"]
+            grid_arrays["known"] = out["known"]
+            payload = {
+                "x0": float(out["xs"][0]),
+                "y0": float(out["ys"][0]),
+                "shape": [int(out["z"].shape[0]), int(out["z"].shape[1])],
+                "known_frac": float(np.asarray(out["known"], dtype=bool).mean()),
+                "calibration": calibration or None,
+                "elapsed_s": float(out["elapsed_s"]),
+                "baseline_span_m": spread,
+            }
+            geometry = {
+                "basis": f"calibrated_multiview_stereo_{method}",
+                "world_frame": "robodojo_world",
+                "length_unit": "m",
+                "depth_is_measured": True,
+                "height_prior_used": False,
+                "agreement_view_count": len(pairs),
+                "multiview_match": "dense_descriptor_plane_sweep_sgm" if method == "plane_sweep" else "opencv_stereo_sgbm",
+                "uncertainty_note": "~2 mm median on near-nadir wrist views; walls fattened by 1-2 cells; known=False cells are filled, not measured",
+            }
+            return payload, geometry
+
+        data, provenance = self._local_perception(
+            "stereo_elevation", kwargs, compute, observation_id=bind_obs_id
+        )
+        return ElevationMap(
+            z=grid_arrays["z"],
+            known=grid_arrays["known"],
+            x0=data["x0"],
+            y0=data["y0"],
+            grid_m=grid_f,
+            method=method,
+            views=tuple(pairs),
+            provenance=provenance,
+        )
+
+    def match_cavities(
+        self,
+        elevation: ElevationMap,
+        footprints: Mapping[str, Any],
+        *,
+        split_z: float | None = None,
+        yaw_window_deg: float = 180.0,
+        yaw_center_deg: float | Mapping[str, float] = 0.0,
+        ambiguity_margin: float = 0.1,
+    ) -> CavityMatch:
+        """0-step joint non-overlapping cavity placement of ``name -> rays_at_z`` footprints in ``elevation`` (clearance + wall-hug; check ``ambiguous`` & ``alternatives``)."""
+        import numpy as np
+
+        from .hosts import robodojo_stereo as stereo
+
+        if not isinstance(elevation, ElevationMap):
+            raise ValueError("elevation must come from robo.stereo_elevation(...)")
+        if not isinstance(footprints, Mapping) or not footprints:
+            raise ValueError("footprints must map names to rays_at_z clouds or (N, 2|3) world points")
+        clouds: dict[str, Any] = {}
+        centres: dict[str, tuple[float, float, float]] = {}
+        for name, fp in footprints.items():
+            pts = np.asarray(getattr(fp, "xyz", fp), dtype=np.float64)
+            if pts.ndim != 2 or pts.shape[1] not in (2, 3) or pts.shape[0] < 3 or not np.isfinite(pts).all():
+                raise ValueError(f"footprint {name!r} must be >= 3 finite (N, 2|3) world points")
+            clouds[str(name)] = pts[:, :2]
+            cz = float(pts[:, 2].mean()) if pts.shape[1] == 3 else 0.0
+            centres[str(name)] = (float(pts[:, 0].mean()), float(pts[:, 1].mean()), cz)
+        split_f = _floats((split_z,), 1, "split_z")[0] if split_z is not None else None
+        window = _floats((yaw_window_deg,), 1, "yaw_window_deg")[0]
+        if window < 0.0:
+            raise ValueError(f"yaw_window_deg must be non-negative, got {yaw_window_deg!r}")
+        margin_tol = _floats((ambiguity_margin,), 1, "ambiguity_margin")[0]
+        if margin_tol < 0.0:
+            raise ValueError(f"ambiguity_margin must be non-negative, got {ambiguity_margin!r}")
+        if isinstance(yaw_center_deg, Mapping):
+            yc: Any = {str(k): _floats((v,), 1, "yaw_center_deg")[0] for k, v in yaw_center_deg.items()}
+        else:
+            yc = _floats((yaw_center_deg,), 1, "yaw_center_deg")[0]
+        bind_obs_id = (
+            elevation.provenance.get("observation_id")
+            if isinstance(elevation.provenance, Mapping)
+            and isinstance(elevation.provenance.get("observation_id"), str)
+            else elevation.views[-1][1]
+        )
+        kwargs: dict[str, Any] = {
+            "objects": sorted(clouds),
+            "elevation_views": [list(v) for v in elevation.views],
+            "split_z": split_f,
+            "yaw_window_deg": window,
+            "yaw_center_deg": yc,
+        }
+
+        def compute(source: dict[str, Any] | None) -> tuple[dict[str, Any], dict[str, Any]]:
+            h, w = elevation.z.shape
+            xs = elevation.x0 + np.arange(w) * elevation.grid_m
+            ys = elevation.y0 + np.arange(h) * elevation.grid_m
+            try:
+                out = stereo.match_cavities(
+                    np.asarray(elevation.z, dtype=np.float32),
+                    np.asarray(elevation.known, dtype=bool),
+                    xs,
+                    ys,
+                    clouds,
+                    split_z=split_f,
+                    yaw_center_deg=yc,
+                    yaw_window_deg=window,
+                )
+            except ValueError as exc:
+                raise ToolError("match_cavities", str(exc)) from exc
+            geometry = {
+                "basis": "elevation_cavity_registration",
+                "world_frame": "robodojo_world",
+                "length_unit": "m",
+                "depth_is_measured": True,
+                "height_prior_used": False,
+                "uncertainty_note": "geometry-only fit; parallel channels of similar width can swap",
+            }
+            return out, geometry
+
+        data, provenance = self._local_perception(
+            "match_cavities", kwargs, compute, observation_id=bind_obs_id
+        )
+        fits = {}
+        for name, f in data["fits"].items():
+            sx, sy, _ = centres[name]
+            fits[name] = CavityFit(
+                name=name,
+                center_xyz=(f["x"], f["y"], f["floor_z"]),
+                source_center_xyz=centres[name],
+                delta_xy_m=(f["x"] - sx, f["y"] - sy),
+                delta_yaw_deg=f["yaw_deg"],
+                score=f["score"],
+                clearance=f["clearance"],
+                wall_hug=f["wall_hug"],
+                alternatives=tuple(tuple(a) for a in f["alternatives"]),
+                provenance=provenance,
+            )
+        margin = data["margin"]
+        return CavityMatch(
+            fits=fits,
+            split_z=data["split_z"],
+            joint_score=data["joint_score"],
+            margin=margin,
+            ambiguous=bool(margin is not None and margin < margin_tol),
             provenance=provenance,
         )
 
@@ -4291,6 +4656,9 @@ __all__ = [
     "STATEFUL_TOOLS",
     "Segment",
     "ShapeMatch",
+    "ElevationMap",
+    "CavityMatch",
+    "CavityFit",
     "State",
     "TCP_OFFSET",
     "TriangulatedPoint",

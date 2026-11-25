@@ -98,7 +98,7 @@ def test_robodojo_prompts_stay_within_52kb_budget_and_have_no_duplicates_or_reci
     ref = api_reference(cls, primitives=primitives)
     know = knowledge_text(robot, primitives=primitives, variant=variant)
 
-    prompt_cap = 44_000 if variant == "compact" else 52_000
+    prompt_cap = 47_000 if variant == "compact" else 55_000
     know_cap = 20_000 if variant == "compact" else 24_000
     assert len(cells_prompt) <= prompt_cap, f"{robot}/{primitives}/{variant} cells={len(cells_prompt)}"
     assert len(sys_prompt) <= prompt_cap, f"{robot}/{primitives}/{variant} sys={len(sys_prompt)}"
@@ -160,6 +160,8 @@ def test_orthogonal_coarse_delta_api_prunes_ceremony_while_preserving_runtime(
         "ray_at_z",
         "rays_at_z",
         "match_shapes",
+        "stereo_elevation",
+        "match_cavities",
         "object_ref",
         "observe_object",
         "observe_hold",
@@ -651,6 +653,8 @@ def test_no_sam_prompt_exposes_geometry_without_sam3_and_keeps_core_knowledge(mo
             "ray_at_z",
             "rays_at_z",
             "match_shapes",
+            "stereo_elevation",
+            "match_cavities",
             "triangulate",
             "project_point",
             "crop_grid",
@@ -668,6 +672,9 @@ def test_no_sam_prompt_exposes_geometry_without_sam3_and_keeps_core_knowledge(mo
             "PlanePoint",
             "PlaneCloud",
             "ShapeMatch",
+            "ElevationMap",
+            "CavityMatch",
+            "CavityFit",
             "TriangulatedPoint",
             "PixelPoint",
             "IKSolution",

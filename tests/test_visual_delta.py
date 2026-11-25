@@ -975,6 +975,85 @@ def test_delta_grasp_aborts_before_closing_on_unexpected_stall(tmp_path):
     assert res2.status == "stopped" and res2.stalled is True
     assert res2.table_contact_stalled is False and res2.close_steps_used == 0
 
+    # contact_table=True stalling mid-air on an obstacle (e.g. container rim at z=0.815,
+    # tip_z=0.802 > TABLE_Z + 0.020) must NOT misclassify as table_contact_stalled or close in air.
+    env3 = _place(FlexibleGripEnvironment(initial_opening=1.0, close_stop=0.0, floor=0.815), z=0.825)
+    host3 = NativeToolkit(env3, None, tmp_path / "rim_stall_single")
+    robo3 = RobodojoOfficialColourRobot(NativeBackend(host3))
+    res3 = robo3.delta_grasp(
+        [start_x, -0.15, 0.778],
+        arm="right",
+        contact_table=True,
+        overdrive_m=0.004,
+        lift_dxyz=(0.0, 0.0, 0.04),
+        max_steps=30,
+    )
+    assert res3.aligned is True and res3.closed is False and res3.close_steps_used == 0
+    assert res3.status == "stopped" and res3.stalled is True
+    assert res3.table_contact_stalled is False and res3.stop_reason == "contact_or_stall"
+    assert res3.opening == pytest.approx(1.0, abs=0.02)
+
+    # Dual-arm contact_table=True: left stalls mid-air on rim (0.815) while right seats on table (0.778).
+    # With independent_stall=True, only right closes/lifts; left stays open with contact_or_stall.
+    def _make_dual_rim_env():
+        e = FlexibleGripEnvironment(initial_opening=1.0, close_stop=0.15)
+        for arm_name, x_sign in (("left", -1.0), ("right", 1.0)):
+            pose = np.eye(4)
+            pose[:3, :3] = kin.orientation(90, 0, 0)
+            pose[:3, 3] = [x_sign * 0.25, -0.15, 0.825]
+            sol = kin.best_solution(arm_name, pose, e.joints[arm_name])
+            assert sol.ok and not sol.collides
+            e.joints[arm_name] = list(sol.q)
+        orig_step = e.step
+
+        def per_arm_floor_step(action):
+            # Clamp left arm TCP at 0.815 (mid-air obstacle) and right arm TCP at 0.778 (tabletop).
+            clamped = dict(action)
+            for a_name, fl in (("left", 0.815), ("right", 0.778)):
+                q_cmd = clamped.get(f"{a_name}_arm_joint_state")
+                if q_cmd is not None and float(kin.tcp(kin.fk(a_name, q_cmd))[2]) < fl:
+                    clamped[f"{a_name}_arm_joint_state"] = list(e.joints[a_name])
+            return orig_step(clamped)
+
+        e.step = per_arm_floor_step
+        return e
+
+    env4 = _make_dual_rim_env()
+    host4 = NativeToolkit(env4, None, tmp_path / "rim_stall_dual")
+    robo4 = RobodojoOfficialColourRobot(NativeBackend(host4))
+    res4 = robo4.delta_grasp(
+        arm="both",
+        left={"target": [-0.25, -0.15, 0.778], "contact_table": True, "overdrive_m": 0.004, "lift_dxyz": (0.0, 0.0, 0.03)},
+        right={"target": [0.25, -0.15, 0.778], "contact_table": True, "overdrive_m": 0.004, "lift_dxyz": (0.0, 0.0, 0.03)},
+        independent_stall=True,
+        max_steps=40,
+    )
+    assert res4.arms["left"]["table_contact_stalled"] is False
+    assert res4.arms["left"]["stalled"] is True
+    assert res4.arms["left"]["stop_reason"] == "contact_or_stall"
+    assert res4.arms["left"]["closed"] is False
+    assert res4.arms["left"]["opening"] == pytest.approx(1.0, abs=0.02)
+    assert res4.arms["right"]["table_contact_stalled"] is True
+    assert res4.arms["right"]["closed"] is True
+    assert res4.arms["right"]["holding"] is True
+
+    # With independent_stall=False, left's mid-air rim stall aborts before closing either arm.
+    env5 = _make_dual_rim_env()
+    host5 = NativeToolkit(env5, None, tmp_path / "rim_stall_dual_coupled")
+    robo5 = RobodojoOfficialColourRobot(NativeBackend(host5))
+    res5 = robo5.delta_grasp(
+        arm="both",
+        left={"target": [-0.25, -0.15, 0.778], "contact_table": True, "overdrive_m": 0.004, "lift_dxyz": (0.0, 0.0, 0.03)},
+        right={"target": [0.25, -0.15, 0.778], "contact_table": True, "overdrive_m": 0.004, "lift_dxyz": (0.0, 0.0, 0.03)},
+        independent_stall=False,
+        max_steps=40,
+    )
+    assert res5.status == "stopped" and res5.stalled is True
+    assert res5.stop_reason == "contact_or_stall"
+    assert res5.close_steps_used == 0
+    assert res5.arms["left"]["table_contact_stalled"] is False
+    assert res5.arms["left"]["closed"] is False and res5.arms["right"]["closed"] is False
+
 
 def test_delta_grasp_preview_provenance_and_budget(tmp_path):
     from codeaspolicy.execution import ExecutionBudget, ExecutionLimit, ExecutionLimits

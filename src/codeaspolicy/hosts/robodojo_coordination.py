@@ -737,6 +737,25 @@ class Controller:
                         return reject(line_error)
                     solved_goal[a] = np.asarray(res.q, float)
                     cur_q_ref[a] = solved_goal[a]
+                if line_error != "joint_arms_requested":
+                    for a in kin.ARMS:
+                        if a not in held_arm_set:
+                            continue
+                        p0 = begin[a][:3, 3]
+                        p1 = leg_goals[a][:3, 3]
+                        min_end_z = float(min(p0[2], p1[2]))
+                        if min_end_z >= 0.88:
+                            continue
+                        horiz_span = float(np.hypot(p1[0] - p0[0], p1[1] - p0[1]))
+                        rot_err = kin.rotation_error(begin[a][:3, :3], leg_goals[a][:3, :3])
+                        if horiz_span < 0.05 and rot_err >= 135.0:
+                            plan["inter_arm_note"] = (
+                                f"Rejected low-altitude joint fallback for held {a} arm "
+                                f"(rotates jaw/object {rot_err:.1f} deg near the table below z=0.88 m after "
+                                f"{line_error!r}). Keep current jaw orientation on vertical lifts "
+                                f"(e.g. robo.fk({a!r}).shifted(dz=...)) or adjust target height/pitch."
+                            )
+                            return reject(f"{a}: unsafe_low_joint_fallback_sweep ({line_error})")
                 fallback_clock = trajectory.backend(self.primitives) if native else clock
                 step_rad = (
                     tools.JOINT_STEP_RAD

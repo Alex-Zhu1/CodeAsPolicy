@@ -43,6 +43,8 @@ ARMS = kin.ARMS
 FRAMES = ("world", "tcp")
 #: Default per-nudge limits and the hard ceiling an argument may raise them to.
 MAX_LINEAR_M = 0.06
+#: Post-close vertical/axial clearance lift allowance for ``delta_grasp`` (clears ~5 cm tray walls).
+MAX_LIFT_M = 0.09
 MAX_ANGULAR_DEG = 20.0
 HARD_LINEAR_M = 0.12
 HARD_ANGULAR_DEG = 45.0
@@ -56,9 +58,13 @@ APPROACH_COARSE_STEP_M = 0.008
 CONTACT_FINE_ZONE_M = 0.012
 LIFT_COARSE_STEP_M = 0.008
 THIN_BREAKAWAY_M = 0.015
+SLENDER_BREAKAWAY_M = 0.009
 TABLE_BREAKAWAY_M = 0.006
 #: Measured opening threshold below which held-part motion uses gentle 3 mm steps.
 THIN_HELD_OPENING = 0.045
+SLENDER_HELD_OPENING = 0.16
+#: Extra PD preload hold steps after initial finger contact on close (builds clamping force).
+CLOSE_HOLD_SETTLE_STEPS = 1
 #: Maximum controlled fingertip overdrive below TABLE_Z when allow_table_contact=True.
 TABLE_TOUCH_OVERDRIVE_M = 0.004
 #: Pre-open tolerance in ``delta_grasp`` (skip pre-open in 0 steps when already within this).
@@ -2375,6 +2381,13 @@ def _lift_phases(
         if rem > 1e-9:
             phases.append((rem, LIFT_COARSE_STEP_M))
         return phases, FINE_STEP_M
+    if closed_opening is not None and closed_opening <= SLENDER_HELD_OPENING:
+        breakaway = min(d, SLENDER_BREAKAWAY_M)
+        rem = max(0.0, d - breakaway)
+        phases = [(breakaway, FINE_STEP_M)]
+        if rem > 1e-9:
+            phases.append((rem, LIFT_COARSE_STEP_M))
+        return phases, FINE_STEP_M
     if contact_table:
         breakaway = min(d, TABLE_BREAKAWAY_M)
         rem = max(0.0, d - breakaway)
@@ -2401,12 +2414,17 @@ def _grip_to(
     status: dict[str, Any] = {}
     last = before
     limit = min(motion.GRIP_MAX_ACTIONS, max(0, max_steps))
+    hold_settle_left = CLOSE_HOLD_SETTLE_STEPS if cmd_f <= 0.05 else 0
     for _ in range(limit):
         primitives._check_cancelled()
         state, status = motion._act(primitives, state, hold, {arm: cmd_f})
         steps += 1
         now = motion._opening(state, arm)
         if _grip_done(now, last, cmd_f, steps):
+            if hold_settle_left > 0 and now > motion.HOLD_MIN_OPENING and not motion._spent(status):
+                hold_settle_left -= 1
+                last = now
+                continue
             break
         last = now
         if motion._spent(status):
@@ -2428,12 +2446,22 @@ def _grip_to_many(
     status: dict[str, Any] = {}
     last = {a: motion._opening(state, a) for a in active}
     limit = min(motion.GRIP_MAX_ACTIONS, max(0, max_steps))
+    hold_settle_left = (
+        CLOSE_HOLD_SETTLE_STEPS if any(cmd <= 0.05 for cmd in active.values()) else 0
+    )
     for _ in range(limit):
         primitives._check_cancelled()
         state, status = motion._act(primitives, state, hold, active)
         steps += 1
         now = {a: motion._opening(state, a) for a in active}
         if all(_grip_done(now[a], last[a], active[a], steps) for a in active):
+            any_obstructed_close = any(
+                active[a] <= 0.05 and now[a] > motion.HOLD_MIN_OPENING for a in active
+            )
+            if hold_settle_left > 0 and any_obstructed_close and not motion._spent(status):
+                hold_settle_left -= 1
+                last = now
+                continue
             break
         last = now
         if motion._spent(status):
@@ -2441,11 +2469,25 @@ def _grip_to_many(
     return state, status, steps, {a: motion._opening(state, a) for a in ARMS}
 
 
+def _resolve_arm_axis(raw_axis: Any, pose_mat: np.ndarray, where: str) -> np.ndarray:
+    if isinstance(raw_axis, str):
+        if raw_axis.strip().lower() != "tcp":
+            raise ValueError(f"{where} must be a 3-vector or 'tcp'")
+        vec = np.asarray(pose_mat[:3, 0], dtype=float)
+    else:
+        vec = _vec3(raw_axis, where)
+    norm = float(np.linalg.norm(vec))
+    if norm <= 1e-9:
+        raise ValueError(f"{where} must be non-zero")
+    return vec / norm
+
+
 def _delta_grasp_arm_spec(
     raw: Any,
     where: str,
     *,
-    default_axis: np.ndarray,
+    pose_mat: np.ndarray,
+    default_axis: np.ndarray | str,
     default_standoff: float,
     default_overdrive: float,
     default_opening: float | None,
@@ -2468,13 +2510,9 @@ def _delta_grasp_arm_spec(
             raise ValueError(f"{where} requires target_xyz/target")
         t_xyz = _vec3(t_raw, f"{where}.target_xyz")
         if "axis" in raw and raw["axis"] is not None:
-            axis_raw = _vec3(raw["axis"], f"{where}.axis")
-            axis_norm = float(np.linalg.norm(axis_raw))
-            if axis_norm <= 1e-9:
-                raise ValueError(f"{where}.axis must be non-zero")
-            u_axis = axis_raw / axis_norm
+            u_axis = _resolve_arm_axis(raw["axis"], pose_mat, f"{where}.axis")
         else:
-            u_axis = default_axis.copy()
+            u_axis = _resolve_arm_axis(default_axis, pose_mat, f"{where}.axis")
         standoff_f = _finite(raw.get("standoff_m", default_standoff), f"{where}.standoff_m")
         overdrive_f = _finite(raw.get("overdrive_m", default_overdrive), f"{where}.overdrive_m")
         op_raw = raw["opening"] if "opening" in raw else default_opening
@@ -2483,7 +2521,7 @@ def _delta_grasp_arm_spec(
         tol_f = _finite(raw.get("align_tol_m", default_tol), f"{where}.align_tol_m")
     else:
         t_xyz = _vec3(raw, f"{where}")
-        u_axis = default_axis.copy()
+        u_axis = _resolve_arm_axis(default_axis, pose_mat, f"{where}.axis")
         standoff_f = default_standoff
         overdrive_f = default_overdrive
         op_raw = default_opening
@@ -2524,7 +2562,7 @@ def _delta_grasp_both(
     *,
     left: Mapping[str, Any] | Sequence[float] | None,
     right: Mapping[str, Any] | Sequence[float] | None,
-    u_axis_default: np.ndarray,
+    u_axis_default: np.ndarray | str,
     standoff_f: float,
     overdrive_f: float,
     opening_f: float | None,
@@ -2538,24 +2576,24 @@ def _delta_grasp_both(
     stall_steps: int,
     preview: bool,
 ) -> dict[str, Any]:
+    state0 = motion._obs(primitives)["state"]
+    q0 = {a: motion._joints(state0, a) for a in ARMS}
+    pose0 = {a: motion._pose_of(a, q0[a]) for a in ARMS}
     try:
         if left is None or right is None:
             raise ValueError("arm='both' requires both left= and right= targets")
         cfgs = {
             a: _delta_grasp_arm_spec(
-                raw, a, default_axis=u_axis_default, default_standoff=standoff_f,
-                default_overdrive=overdrive_f, default_opening=opening_f,
-                default_contact_table=contact_table, default_lift_dxyz=lift_dxyz,
-                default_tol=tol_f,
+                raw, a, pose_mat=pose0[a], default_axis=u_axis_default,
+                default_standoff=standoff_f, default_overdrive=overdrive_f,
+                default_opening=opening_f, default_contact_table=contact_table,
+                default_lift_dxyz=lift_dxyz, default_tol=tol_f,
             )
             for a, raw in (("left", left), ("right", right))
         }
     except ValueError as exc:
         return {"error": f"delta_grasp: {exc}"}
 
-    state0 = motion._obs(primitives)["state"]
-    q0 = {a: motion._joints(state0, a) for a in ARMS}
-    pose0 = {a: motion._pose_of(a, q0[a]) for a in ARMS}
     tcp_before = {a: pose0[a][:3, 3] for a in ARMS}
     opening_before = {a: motion._opening(state0, a) for a in ARMS}
     grip_cmds = getattr(primitives, "_grip_commands", None) or {}
@@ -2698,10 +2736,11 @@ def _delta_grasp_both(
                      f"max_linear_m {max_lin_f:.4f} m; re-stage closer before delta_grasp",
             )
             return finish(state0)
-        if c["lift_vec"] is not None and c["lift_norm"] > max_lin_f + 1e-9:
+        lift_lim_f = min(HARD_LINEAR_M, max(max_lin_f, MAX_LIFT_M))
+        if c["lift_vec"] is not None and c["lift_norm"] > lift_lim_f + 1e-9:
             result.update(
                 stop_reason="delta_exceeds_limit", lift_status="rejected",
-                note=f"{a}: lift_dxyz {c['lift_norm']:.4f} m exceeds max_linear_m {max_lin_f:.4f} m",
+                note=f"{a}: lift_dxyz {c['lift_norm']:.4f} m exceeds max_lift_m {lift_lim_f:.4f} m",
             )
             return finish(state0)
 
@@ -3397,7 +3436,9 @@ def _delta_grasp_both(
             right={"dxyz": lift_dxyz_cmd["right"]},
             frame="world", compact=True, stop_on_stall=True,
             independent_stall=independent_stall,
-            stall_steps=stall_steps, max_linear_m=max_lin_f, max_steps=left_b,
+            stall_steps=stall_steps,
+            max_linear_m=min(HARD_LINEAR_M, max(max_lin_f, MAX_LIFT_M)),
+            max_steps=left_b,
             reserve_steps=reserve_steps, step_m=LIFT_COARSE_STEP_M,
             allow_table_contact=any(lift_allow_table.values()),
             _arm_allow_table_contact=lift_allow_table,
@@ -3539,11 +3580,17 @@ def delta_grasp(
     try:
         if arm not in (*ARMS, "both"):
             raise ValueError("arm must be 'left', 'right' or 'both'")
-        axis_raw = _vec3(axis, "axis")
-        axis_norm = float(np.linalg.norm(axis_raw))
-        if axis_norm <= 1e-9:
-            raise ValueError("axis must be non-zero")
-        u_axis = axis_raw / axis_norm
+        u_axis_spec: np.ndarray | str
+        if isinstance(axis, str):
+            if axis.strip().lower() != "tcp":
+                raise ValueError("axis must be a 3-vector or 'tcp'")
+            u_axis_spec = "tcp"
+        else:
+            axis_raw = _vec3(axis, "axis")
+            axis_norm = float(np.linalg.norm(axis_raw))
+            if axis_norm <= 1e-9:
+                raise ValueError("axis must be non-zero")
+            u_axis_spec = axis_raw / axis_norm
         standoff_f = _finite(standoff_m, "standoff_m")
         if standoff_f < 0.0:
             raise ValueError("standoff_m must be >= 0")
@@ -3594,7 +3641,7 @@ def delta_grasp(
 
     if arm == "both":
         return _delta_grasp_both(
-            primitives, start_joints, left=left, right=right, u_axis_default=u_axis,
+            primitives, start_joints, left=left, right=right, u_axis_default=u_axis_spec,
             standoff_f=standoff_f, overdrive_f=overdrive_f, opening_f=opening_f,
             contact_table=contact_table, lift_dxyz=lift_dxyz,
             independent_stall=independent_stall, tol_f=tol_f,
@@ -3605,6 +3652,7 @@ def delta_grasp(
     state0 = motion._obs(primitives)["state"]
     q0 = motion._joints(state0, arm)
     pose0 = motion._pose_of(arm, q0)
+    u_axis = _resolve_arm_axis(u_axis_spec, pose0, "axis")
     tcp_before = pose0[:3, 3]
     opening_before = motion._opening(state0, arm)
     last_grip_cmd = (getattr(primitives, "_grip_commands", None) or {}).get(arm)
@@ -3716,11 +3764,12 @@ def delta_grasp(
         )
         return finish(state0)
 
-    if lift_vec is not None and lift_norm > max_lin_f + 1e-9:
+    lift_lim_f = min(HARD_LINEAR_M, max(max_lin_f, MAX_LIFT_M))
+    if lift_vec is not None and lift_norm > lift_lim_f + 1e-9:
         result.update(
             stop_reason="delta_exceeds_limit",
             lift_status="rejected",
-            note=f"{arm}: lift_dxyz {lift_norm:.4f} m exceeds max_linear_m {max_lin_f:.4f} m",
+            note=f"{arm}: lift_dxyz {lift_norm:.4f} m exceeds max_lift_m {lift_lim_f:.4f} m",
         )
         return finish(state0)
 
@@ -4150,7 +4199,7 @@ def delta_grasp(
     lift_res = nudge(
         primitives, start_joints, arm, dxyz=lift_vec.tolist(), frame="world",
         compact=True, stop_on_stall=True, stall_steps=stall_steps,
-        max_linear_m=max_lin_f, max_steps=left, reserve_steps=reserve_steps,
+        max_linear_m=lift_lim_f, max_steps=left, reserve_steps=reserve_steps,
         step_m=LIFT_COARSE_STEP_M, allow_table_contact=contact_table,
         _arm_waypoints={arm: (lift_tgt, lift_live_ways)},
         _arm_settle_step_m={arm: lift_settle},
@@ -4249,7 +4298,7 @@ _DELTA_GRASP_SCHEMA = {
     "properties": {
         "target_xyz": {"type": ["array", "null"], "items": {"type": "number"}},
         "arm": {"type": "string", "enum": [*ARMS, "both"]},
-        "axis": _VEC3,
+        "axis": {"oneOf": [_VEC3, {"type": "string", "enum": ["tcp"]}]},
         "standoff_m": {"type": "number"},
         "overdrive_m": {"type": "number"},
         "opening": {"type": ["number", "null"]},

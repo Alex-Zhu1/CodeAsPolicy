@@ -230,6 +230,9 @@ class VisualSupervisor:
         self._reviewed_unknowns = {}
         self._reviewed_rules = set()
         self._reviewed_joyai = set()
+        self._joyai_sticky_contract = None
+        self._joyai_seeded_initial = False
+        self._joyai_pre_frame = None
         self.begin_cell(0)
 
     def _get_joyai_client(self):
@@ -336,6 +339,8 @@ class VisualSupervisor:
             self._rule_scope = scope
         self.unknowns = {key: fact["unknown_streak"] for key, fact in self.ledger.facts.items()}
         self.previous = None
+        if self.config.backend == "joyai" and proactive_enabled and not facts:
+            self._joyai_sticky_contract = copy.deepcopy(self.contract)
         self._save_evidence("watch")
 
     def _contract_record(self):
@@ -462,17 +467,42 @@ class VisualSupervisor:
             raise SupervisionPause(self.paused)
         if self.contract is None:
             if self.config.backend == "joyai":
-                # JoyAI proactive streaming requires no pre-declared VQA facts; auto-bind
-                # a default streaming contract when the cell omitted an explicit watch().
-                task_text = getattr(robo, "task", None) if robo is not None else None
-                auto_phase = f"{tool} ({task_text})" if task_text else f"execute {tool}"
-                self.watch(auto_phase[:200], proactive=True)
+                # Persist explicit phase/alerts across cells & operation_resume; otherwise
+                # auto-bind a tool-aware proactive streaming contract.
+                if self._joyai_sticky_contract is not None:
+                    self.contract = copy.deepcopy(self._joyai_sticky_contract)
+                else:
+                    task_text = getattr(robo, "task", None) if robo is not None else None
+                    auto_phase = f"{tool} ({task_text})" if task_text else f"execute {tool}"
+                    self.watch(
+                        auto_phase[:200],
+                        proactive=True,
+                        alerts=[
+                            "gripper closed empty or missed target object",
+                            "held object slipped, twisted loose, or dropped",
+                            "arm or tool snagged on container wall or overhangs rim/divider",
+                        ],
+                    )
+                    # Do not lock generic auto-phase over a later explicit watch, only fill empty cells.
+                    self._joyai_sticky_contract = None
             else:
                 if self.config.mode == "pause":
                     self.paused = "missing_contract"
                 self._record(dict(cell=self.cell, tool=tool, event="missing_contract"))
                 self._interrupt("missing_contract: call watch before motion")
                 return
+        if (
+            self.config.backend == "joyai"
+            and not self._joyai_seeded_initial
+            and self._joyai_pre_frame is None
+            and robo is not None
+        ):
+            try:
+                pre_prefix = self.directory / f"{self.run_id}-00000-init"
+                pre_obs, _ = self._capture(robo, pre_prefix, None, strict=False)
+                self._joyai_pre_frame = pre_obs
+            except Exception:
+                self._joyai_pre_frame = None
         if robo is not None:
             self._evaluate_invariants(robo, stage="before_action", tool=tool)
         if robo is not None and self.last_endpoint is not None:
@@ -588,11 +618,22 @@ class VisualSupervisor:
             (outcome or {}).get("recoverable") is True
             or (no_motion and bool((outcome or {}).get("ik_error")))
         )
+        use_joyai_proactive = bool(
+            self.contract
+            and not self.contract.get("facts")
+            and self.contract.get("proactive")
+        )
         if recoverable and progressed:
             # A partial endpoint is real evidence. Check it before returning the
             # result to a caller-written correction loop; visual pauses still win.
             report.update(motion_event="motion_incomplete",
                           primitive_outcome=copy.deepcopy(outcome),
+                          executed_steps=step - steps_before)
+        elif use_joyai_proactive and progressed and missed:
+            # Stream stalled/incomplete endpoints through JoyAI too so visual slip/snag
+            # diagnostics accompany the controller pause for Python-code correction.
+            report.update(motion_event="motion_incomplete",
+                          primitive_outcome=copy.deepcopy(outcome or {}),
                           executed_steps=step - steps_before)
         elif missed or not progressed:
             # A controller refusal is not a Valen failure. Never use an unchanged
@@ -626,7 +667,14 @@ class VisualSupervisor:
         invariant_report = self._evaluate_invariants(robo, stage="after_action", tool=tool)
         if self.contract and not self.contract.get("facts"):
             if self.contract.get("proactive"):
-                self._evaluate_proactive(robo, report, prefix, steps_before=steps_before)
+                self._evaluate_proactive(
+                    robo,
+                    report,
+                    prefix,
+                    steps_before=steps_before,
+                    outcome=outcome,
+                    unrecoverable_miss=bool(missed and not recoverable),
+                )
                 return
             # Pure invariant supervision: no Valen VQA questions to evaluate
             self.paused = None
@@ -852,8 +900,43 @@ class VisualSupervisor:
             detail = report.get("error") or ", ".join(report.get("triggers", []))
             self._interrupt(report["event"] + ": " + detail)
 
+    def _build_joyai_proprio(
+        self, robo, report: dict, steps_before: int | None, outcome: dict | None
+    ) -> dict:
+        out = outcome if isinstance(outcome, dict) else {}
+        step_now = report.get("step")
+        exec_steps = (
+            max(0, step_now - steps_before)
+            if type(step_now) is int and type(steps_before) is int
+            else report.get("executed_steps")
+        )
+        proprio: dict = {
+            "tool": report.get("tool"),
+            "executed_steps": exec_steps,
+            "motion_event": report.get("motion_event"),
+        }
+        for key in (
+            "arm", "status", "stop_reason", "stalled", "table_contact_stalled",
+            "closed", "holding", "closed_opening", "retained_closure",
+        ):
+            if key in out and out[key] is not None:
+                proprio[key] = out[key]
+        # Capture live gripper openings when exposed on the robot state
+        try:
+            st = getattr(robo, "_last_state", None)
+            if st is not None:
+                for side in ("left", "right"):
+                    arm_st = getattr(st, side, None)
+                    g_open = getattr(arm_st, "gripper", None)
+                    if isinstance(g_open, (int, float)):
+                        proprio[f"{side}_opening"] = round(float(g_open), 3)
+        except Exception:
+            pass
+        return proprio
+
     def _evaluate_proactive(self, robo, report, prefix, *, steps_before=None,
-                            observation_id=None, strict=False):
+                            observation_id=None, strict=False, outcome=None,
+                            unrecoverable_miss: bool = False):
         """Stream endpoint frames to JoyAI-VL-Interaction (/trigger) for proactive review."""
         started = time.perf_counter()
         self.evidence = []
@@ -872,12 +955,61 @@ class VisualSupervisor:
                 alert_notes = list(self.contract.get("proactive_alerts") or [])
                 if self.contract.get("proactive_note"):
                     alert_notes.append(self.contract["proactive_note"])
+                step_id = current.get("step_id")
+                sim_time_s = (
+                    round(float(step_id) / 25.0, 2)
+                    if isinstance(step_id, (int, float)) and not isinstance(step_id, bool)
+                    else None
+                )
+                client = self._get_joyai_client()
+                # Seed pre-motion frame once on the first progressed action so JoyAI sees
+                # the initial scene before judging the first delta/transport transition.
+                if (
+                    not strict
+                    and not self._joyai_seeded_initial
+                    and self._joyai_pre_frame is not None
+                    and self._joyai_pre_frame.get("step_id") != step_id
+                ):
+                    pre_obs = self._joyai_pre_frame
+                    self._joyai_seeded_initial = True
+                    self._joyai_pre_frame = None
+                    pre_step = pre_obs.get("step_id", 0)
+                    pre_packet = dict(
+                        session_id=self.run_id,
+                        phase=self.contract["phase"],
+                        task=getattr(robo, "task", None),
+                        step_id=pre_step,
+                        timestamp_s=(
+                            round(float(pre_step) / 25.0, 2)
+                            if isinstance(pre_step, (int, float))
+                            else 0.0
+                        ),
+                        alerts=alert_notes,
+                        done_when=self.contract.get("done_when"),
+                        enable_probe=False,
+                        images=[
+                            dict(camera=img["camera"], path=img["path"])
+                            for img in pre_obs.get("images", [])
+                        ],
+                    )
+                    if pre_packet["images"]:
+                        client.trigger(pre_packet)
+                else:
+                    self._joyai_seeded_initial = True
+                    self._joyai_pre_frame = None
+
+                proprio = (
+                    None
+                    if strict
+                    else self._build_joyai_proprio(robo, report, steps_before, outcome)
+                )
                 packet = dict(
                     session_id=self.run_id,
                     phase=self.contract["phase"],
                     task=getattr(robo, "task", None),
-                    step_id=current.get("step_id"),
-                    timestamp_s=current.get("captured_at"),
+                    step_id=step_id,
+                    timestamp_s=sim_time_s,
+                    proprio=proprio,
                     alerts=alert_notes,
                     done_when=self.contract.get("done_when"),
                     images=[
@@ -888,7 +1020,7 @@ class VisualSupervisor:
                 Path(f"{prefix}-trigger-request.json").write_text(
                     json.dumps(packet, allow_nan=False), encoding="utf-8"
                 )
-                decision = self._get_joyai_client().trigger(packet)
+                decision = client.trigger(packet)
                 if time.perf_counter() - started > self.config.timeout_s:
                     raise TimeoutError("Visual trigger exceeded the monitor time budget")
                 if not isinstance(decision, dict) or decision.get("action") not in (
@@ -938,6 +1070,13 @@ class VisualSupervisor:
                 else:
                     # Benign progress commentary clears prior alert latch without pausing the cell.
                     self._reviewed_joyai.discard((phase_key, "alert"))
+            if unrecoverable_miss:
+                miss_reason = (
+                    (outcome or {}).get("ik_error")
+                    or (outcome or {}).get("note")
+                    or "Target not reached; inspect controller outcome"
+                )
+                triggers.insert(0, f"motion_incomplete:{miss_reason}")
             if not strict and self.actions >= self.config.max_actions:
                 triggers.append("action_budget_review")
             report.update(
@@ -945,12 +1084,17 @@ class VisualSupervisor:
                     k: decision.get(k)
                     for k in (
                         "action", "normalized", "trigger_kind", "message",
-                        "delegation_query", "trigger_prob", "silence_prob", "vllm_ms",
+                        "delegation_query", "trigger_prob", "silence_prob",
+                        "probe_triggered", "probe_reason", "initial_trigger_prob", "vllm_ms",
                     )
                     if decision.get(k) is not None
                 },
                 blocked=self._blockers(),
-                event="review" if triggers else "clear",
+                event=(
+                    "motion_incomplete"
+                    if (unrecoverable_miss and len(triggers) == 1)
+                    else ("review" if triggers else "clear")
+                ),
                 triggers=triggers,
             )
         except BaseException as exc:

@@ -247,6 +247,27 @@ def build_prompt(
     )
 
 
+#: Targeted compaction prompt for robotic manipulation episodes: drops stale
+#: historical image observations (including step-0 task-card images) so post-
+#: compaction decisions rely strictly on current visual frames and live state.
+DEFAULT_CODEX_COMPACT_PROMPT = (
+    "You are compacting context for a closed-loop robotic manipulation episode. "
+    "CRITICAL IMAGE CURRENCY RULE: Ignore and discard ALL historical camera image observations, "
+    "earlier visual descriptions, and pre-motion pixel/3D coordinates—including the initial "
+    "step-0 task-card images attached to the first user message—because robot and object "
+    "positions change after every motion. Treat ONLY the latest/current camera observation and "
+    "live robo.state() (env_steps, tcp_pos, gripper) as visual truth; if no post-motion image "
+    "from the current step is visible after compaction, call robo.show('all') or robo.snapshot() "
+    "before acting on visual coordinates. "
+    "Write a concise state checkpoint preserving ONLY: "
+    "(1) task goal and remaining uncompleted subgoals; "
+    "(2) latest confirmed env_steps, per-arm holding state, and each object's verified physical "
+    "status (cleanly seated inside target bounds vs outside/overhanging vs held); "
+    "(3) confirmed kinematic/collision constraints and failed grasp/motion parameters NOT to repeat; "
+    "(4) live Python workspace variable names, helper functions, and active motion intent_ids."
+)
+
+
 def _codex_argv(
     *,
     codex_bin: str,
@@ -258,7 +279,23 @@ def _codex_argv(
     images: list[str],
     base_url: str | None,
     api_key_env: str | None,
+    codex_home: str | None = None,
+    compact_prompt: str | None = DEFAULT_CODEX_COMPACT_PROMPT,
 ) -> list[str]:
+    home_has_compact_prompt = False
+    if codex_home:
+        cfg_file = Path(codex_home).expanduser() / "config.toml"
+        if cfg_file.is_file():
+            cfg_txt = cfg_file.read_text(encoding="utf-8", errors="replace")
+            home_has_compact_prompt = bool(
+                re.search(r"^\s*compact_prompt\s*=", cfg_txt, re.MULTILINE)
+            )
+    env_compact = os.environ.get("CODEX_COMPACT_PROMPT")
+    effective_compact = (
+        env_compact
+        if env_compact is not None
+        else (None if home_has_compact_prompt else compact_prompt)
+    )
     argv = [
         codex_bin,
         "exec",
@@ -284,6 +321,11 @@ def _codex_argv(
                 f"model_auto_compact_token_limit={int(os.environ['CODEX_AUTO_COMPACT_TOKEN_LIMIT'])}",
             ]
             if os.environ.get("CODEX_AUTO_COMPACT_TOKEN_LIMIT")
+            else []
+        ),
+        *(
+            ["-c", f"compact_prompt={json.dumps(effective_compact)}"]
+            if effective_compact
             else []
         ),
         *provider_overrides(base_url, api_key_env),
@@ -465,6 +507,16 @@ def _codex_context_config(codex_home: str | None) -> dict[str, Any]:
     if override:
         values["model_auto_compact_token_limit"] = int(override)
         values["source"] = "CODEX_AUTO_COMPACT_TOKEN_LIMIT"
+    if os.environ.get("CODEX_COMPACT_PROMPT") is not None:
+        values["compact_prompt_source"] = (
+            "CODEX_COMPACT_PROMPT" if os.environ["CODEX_COMPACT_PROMPT"] else "disabled"
+        )
+    elif config is not None and config.is_file() and re.search(
+        r"^\s*compact_prompt\s*=", config.read_text(encoding="utf-8", errors="replace"), re.MULTILINE
+    ):
+        values["compact_prompt_source"] = "config.toml"
+    else:
+        values["compact_prompt_source"] = "default_robot_image_currency"
     return values
 
 
@@ -835,6 +887,7 @@ def play_episode(
                 images=images,
                 base_url=base_url,
                 api_key_env=api_key_env,
+                codex_home=codex_home,
             )
             if codex_home:
                 result["host"]["codex_home"] = env["CODEX_HOME"]

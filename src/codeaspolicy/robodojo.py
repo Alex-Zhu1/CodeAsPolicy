@@ -2533,7 +2533,7 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         target: Any = None,
         arm: str = "right",
         *,
-        axis: Sequence[float] = (0.0, 0.0, -1.0),
+        axis: Sequence[float] | str = (0.0, 0.0, -1.0),
         standoff_m: float = 0.0,
         overdrive_m: float = 0.0,
         opening: float | None = None,
@@ -4052,10 +4052,14 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
 
     def _validate_delta_grasp_arm_opts(
         self, axis, standoff_m, overdrive_m, opening, contact_table, lift_dxyz, align_tol_m, prefix: str = "",
-    ) -> tuple[tuple[float, ...], float, float, float | None, bool, tuple[float, ...] | None, float]:
-        ax = _floats(axis, 3, f"{prefix}axis")
-        if math.sqrt(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]) <= 1e-9:
-            raise ValueError(f"{prefix}axis must be non-zero")
+    ) -> tuple[tuple[float, ...] | str, float, float, float | None, bool, tuple[float, ...] | None, float]:
+        ax: tuple[float, ...] | str
+        if isinstance(axis, str) and axis.strip().lower() == "tcp":
+            ax = "tcp"
+        else:
+            ax = _floats(axis, 3, f"{prefix}axis")
+            if math.sqrt(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]) <= 1e-9:
+                raise ValueError(f"{prefix}axis must be non-zero")
         if type(contact_table) is not bool:
             raise ValueError(f"{prefix}contact_table must be bool")
         if isinstance(standoff_m, bool):
@@ -4110,7 +4114,7 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
             kwargs: dict[str, Any] = {
                 "target_xyz": list(t_xyz),
                 "arm": which,
-                "axis": list(ax),
+                "axis": ax if isinstance(ax, str) else list(ax),
                 "standoff_m": s_val,
                 "overdrive_m": o_val,
                 "contact_table": ct_val,
@@ -4167,7 +4171,7 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
             targets_to_check.append(arm_target)
             entry: dict[str, Any] = {
                 "target_xyz": list(t_xyz),
-                "axis": list(a_ax),
+                "axis": a_ax if isinstance(a_ax, str) else list(a_ax),
                 "standoff_m": a_s,
                 "overdrive_m": a_o,
                 "contact_table": a_ct,
@@ -4211,7 +4215,15 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
             table_contact_stalled=bool(p.get("table_contact_stalled")),
             stop_reason=p.get("stop_reason"),
             target_xyz=_tuple3(p.get("target_xyz", kwargs.get("target_xyz"))),
-            axis=_tuple3(p.get("axis", kwargs.get("axis", (0.0, 0.0, -1.0)))),
+            axis=_tuple3(
+                p["axis"]
+                if p.get("axis") is not None and not isinstance(p.get("axis"), str)
+                else (
+                    kwargs["axis"]
+                    if isinstance(kwargs.get("axis"), (list, tuple))
+                    else (0.0, 0.0, -1.0)
+                )
+            ),
             standoff_m=float(p.get("standoff_m", kwargs.get("standoff_m", 0.0))),
             overdrive_m=float(p.get("overdrive_m", kwargs.get("overdrive_m", 0.0))),
             contact_table=bool(p.get("contact_table", kwargs.get("contact_table", False))),
@@ -4422,7 +4434,15 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
             stop_reason=p.get("stop_reason"),
             feature_xyz=_tuple3(p.get("feature_xyz", kwargs.get("feature_xyz"))),
             target_xyz=_tuple3(p.get("target_xyz", kwargs.get("target_xyz"))),
-            axis=_tuple3(p.get("axis", kwargs.get("axis", (0.0, 0.0, -1.0)))),
+            axis=_tuple3(
+                p["axis"]
+                if p.get("axis") is not None and not isinstance(p.get("axis"), str)
+                else (
+                    kwargs["axis"]
+                    if isinstance(kwargs.get("axis"), (list, tuple))
+                    else (0.0, 0.0, -1.0)
+                )
+            ),
             axial_gap_m=float(p.get("axial_gap_m", math.nan)),
             transverse_delta=_tuple3(p.get("transverse_delta")),
             planned_dxyz=_tuple3(p.get("planned_dxyz")),

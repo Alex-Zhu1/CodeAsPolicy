@@ -104,12 +104,18 @@ def test_http_server_predict_and_trigger_round_trip(tmp_path: Path):
         {"text": "B", "top_logprobs": [{"B": -0.10, "A": -2.6, "C": -3.8}]},
         # 3. /predict noul
         {"text": "NO", "top_logprobs": [{"NO": -0.05, "YES": -3.9, "UNKNOWN": -4.0}]},
-        # 4. /trigger turn 1 -> silence
-        {"text": "</silence>", "top_logprobs": [{"</silence>": -0.03, "</response>": -3.5}]},
-        # 5. /trigger turn 2 -> anomaly alert
+        # 4. /trigger turn 1 -> normal low-prob silence (no probe needed)
+        {"text": "</silence>", "top_logprobs": [{"</silence>": -0.0005, "</response>": -7.6}]},
+        # 5. /trigger turn 2 -> direct anomaly alert
         {
             "text": "</response> ALERT: Object dropped onto table.",
             "top_logprobs": [{"</response>": -0.04, "</silence>": -3.2}],
+        },
+        # 6. /trigger turn 3 -> greedy silence with elevated p_trig (~0.047) triggers probe -> ALERT!
+        {"text": "</silence>", "top_logprobs": [{"</silence>": -0.048, "</response>": -3.00}]},
+        {
+            "text": "</response> ALERT: Gripper closed empty beside handle; re-align with axis='tcp'.",
+            "top_logprobs": [{"</response>": -0.02, "</silence>": -4.0}],
         },
     ])
     engine = JoyAITriggerEngine(backend, max_workers=1)
@@ -177,19 +183,20 @@ def test_http_server_predict_and_trigger_round_trip(tmp_path: Path):
             "session_id": "ep-42",
             "phase": "grasp block",
             "step_id": 10,
-            "timestamp_s": 1.0,
+            "timestamp_s": 1795628090.7,  # Unix epoch must rebase to sim seconds (10 / 25 = 0.4s)
             "images": [
                 {"camera": "cam_head", "path": str(cam_head)},
                 {"camera": "cam_wrist", "path": str(cam_wrist)},
             ],
         })
         assert t1["action"] == "silence" and t1["turn"] == 1 and not t1["should_interrupt"]
+        assert t1["time_marker"] == "0.4 seconds"
 
         t2 = joy_client.trigger({
             "session_id": "ep-42",
             "phase": "grasp block",
-            "step_id": 15,
-            "timestamp_s": 2.0,
+            "step_id": 25,
+            "timestamp_s": 1795628130.2,
             "images": [
                 {"camera": "cam_head", "path": str(cam_head)},
                 {"camera": "cam_wrist", "path": str(cam_wrist)},
@@ -197,12 +204,35 @@ def test_http_server_predict_and_trigger_round_trip(tmp_path: Path):
         })
         assert t2["action"] == "response" and t2["turn"] == 2 and t2["should_interrupt"]
         assert t2["trigger_kind"] == "anomaly"
+        assert t2["time_marker"] == "1.0 seconds"
         # Verify turn 2 carried turn 1's assistant </silence> in multi-turn streaming context
-        sent_msgs = backend.calls[-1]["messages"]
+        sent_msgs = backend.calls[4]["messages"]
         assert any(
             m.get("role") == "assistant" and m.get("content") == "</silence>"
             for m in sent_msgs
         )
+
+        # Turn 3: greedy </silence> with p_trig ~ 0.047 + suspicious proprio triggers verification probe
+        t3 = joy_client.trigger({
+            "session_id": "ep-42",
+            "phase": "grasp handle",
+            "step_id": 40,
+            "proprio": {
+                "tool": "delta_grasp",
+                "executed_steps": 18,
+                "closed": True,
+                "holding": False,
+                "closed_opening": 0.0,
+            },
+            "images": [
+                {"camera": "cam_head", "path": str(cam_head)},
+                {"camera": "cam_wrist", "path": str(cam_wrist)},
+            ],
+        })
+        assert t3["probe_triggered"] is True
+        assert "gripper_closed_not_holding" in t3["probe_reason"]
+        assert t3["action"] == "response" and t3["trigger_kind"] == "anomaly"
+        assert "closed empty" in t3["message"]
 
         rst = joy_client.reset("ep-42")
         assert rst["ok"] and rst["removed"] is True
@@ -233,14 +263,25 @@ def test_proactive_joyai_supervisor_silences_normal_steps_and_pauses_on_alert_or
         backend="joyai",
     )
     joy_client = ScriptedJoyAI([
+        # Initial step-0 pre-frame seed before first motion
         {
             "action": "silence",
             "normalized": "</silence>",
             "should_interrupt": False,
             "trigger_kind": "none",
             "message": "",
-            "trigger_prob": 0.03,
-            "silence_prob": 0.97,
+            "trigger_prob": 0.0004,
+            "silence_prob": 0.9996,
+            "vllm_ms": 95.0,
+        },
+        {
+            "action": "silence",
+            "normalized": "</silence>",
+            "should_interrupt": False,
+            "trigger_kind": "none",
+            "message": "",
+            "trigger_prob": 0.001,
+            "silence_prob": 0.999,
             "vllm_ms": 85.0,
         },
         {
@@ -252,17 +293,6 @@ def test_proactive_joyai_supervisor_silences_normal_steps_and_pauses_on_alert_or
             "trigger_prob": 0.96,
             "silence_prob": 0.04,
             "vllm_ms": 112.0,
-        },
-        {
-            "action": "delegate",
-            "normalized": "</response> View occluded. </delegation> Re-check wrist camera",
-            "should_interrupt": True,
-            "trigger_kind": "delegate",
-            "message": "View occluded.",
-            "delegation_query": "Re-check wrist camera",
-            "trigger_prob": 0.91,
-            "silence_prob": 0.09,
-            "vllm_ms": 98.0,
         },
     ])
     supervisor = VisualSupervisor(config, tmp_path / "audit", joyai_client=joy_client)
@@ -282,16 +312,19 @@ def test_proactive_joyai_supervisor_silences_normal_steps_and_pauses_on_alert_or
         + move * 3
     )
     res = tk.execute_tool("python", {"code": code})
-    # Step 1 was </silence> (continued), Step 2 fired joyai_alert (paused before Step 3!)
+    # Pre-frame (step 0) seeded + Step 1 was </silence> (continued) + Step 2 fired joyai_alert!
     assert res.result["execution_paused"] is True
     assert robo._ledger.stateful_calls() == 2
+    assert joy_client.packets[0]["step_id"] == 0 and joy_client.packets[0]["enable_probe"] is False
+    assert joy_client.packets[1]["proprio"]["tool"] == "move_to"
+    assert joy_client.packets[1]["timestamp_s"] < 100.0  # Relative sim seconds, never Unix epoch
     reports = res.result["supervision"]["reports"]
     assert [r["event"] for r in reports] == ["clear", "review"]
     assert reports[-1]["triggers"] == ["joyai_alert:ALERT: Black bowl slipped from fingers."]
     assert len(res.images) == len(robo.CAMERAS)
 
-    # Next cell omits watch() entirely -> auto-watch binds without missing_contract,
-    # benign observation stays clear, and delegation pauses once
+    # Next cell omits watch() entirely -> sticky phase + alerts persist across cells without
+    # missing_contract, benign observation stays clear, and delegation pauses once
     joy_client_extra = ScriptedJoyAI([
         {
             "action": "response",
@@ -319,14 +352,57 @@ def test_proactive_joyai_supervisor_silences_normal_steps_and_pauses_on_alert_or
     res2 = tk.execute_tool("python", {"code": "print(keep_var)\n" + move + move})
     assert res2.result["stdout"] == "99\n"
     assert res2.result["execution_paused"] is True
+    # Sticky contract preserved the user's phase & alerts across cells!
+    assert joy_client_extra.packets[0]["phase"] == "grasp and lift black bowl"
+    assert joy_client_extra.packets[0]["alerts"] == ["bowl slips from gripper"]
     assert [r["event"] for r in res2.result["supervision"]["reports"]] == ["clear", "review"]
     assert res2.result["supervision"]["reports"][-1]["triggers"] == [
         "joyai_delegate:Re-check wrist camera"
     ]
     prompt_txt = monitor_prompt(config)
     assert "JoyAI-VL-Interaction" in prompt_txt
-    assert "Astra–JoyAI streaming trigger skill" in prompt_txt
+    assert "Astra–JoyAI continuous visual supervision & Code-as-Monitor skill" in prompt_txt
     assert "move_both" not in prompt_txt
+
+
+def test_tilted_delta_grasp_axis_tcp_and_high_wall_clearance_lift(tmp_path: Path):
+    import numpy as np
+    from codeaspolicy.hosts import robodojo_kinematics as kin
+    from tests.test_visual_delta import (
+        FlexibleGripEnvironment,
+        NativeBackend,
+        NativeToolkit,
+        RobodojoOfficialColourRobot,
+    )
+
+    # Stage right arm at 45-deg tilt (pitch=45, yaw=0 -> pointing (0, +0.707, -0.707))
+    env = FlexibleGripEnvironment(initial_opening=1.0, close_stop=0.11)
+    pose_r = np.eye(4)
+    pose_r[:3, :3] = kin.orientation(45, 0, 0)
+    pose_r[:3, 3] = [0.22, -0.18, 0.82]
+    sol = kin.best_solution("right", pose_r, env.joints["right"])
+    assert sol.ok and not sol.collides
+    env.joints["right"] = list(sol.q)
+    host = NativeToolkit(env, None, tmp_path / "tilted_grasp")
+    robo = RobodojoOfficialColourRobot(NativeBackend(host))
+
+    pointing = pose_r[:3, 0]  # (0, +0.7071, -0.7071)
+    target_pt = (pose_r[:3, 3] + pointing * 0.025).tolist()
+    # axis="tcp" aligns approach along jaw bore and lift_dxyz=(0,0,0.08) clears 5 cm tray walls!
+    res = robo.delta_grasp(
+        target_pt,
+        arm="right",
+        axis="tcp",
+        opening=0.8,
+        lift_dxyz=(0.0, 0.0, 0.08),
+        max_steps=44,
+    )
+    assert res.status == "completed" and res.reached is True and res.closed is True
+    assert res.holding is True and res.retained_closure is True
+    assert np.allclose(res.axis, pointing, atol=5e-3)
+    # Slender shaft (0.11 <= 0.16) + clamp preload settle (>= 3 close steps) + 8 cm vertical lift
+    assert res.close_steps_used >= 3
+    assert res.final_xyz[2] == pytest.approx(target_pt[2] + 0.08, abs=0.005)
 
 
 def test_cli_joyai_backend_forwarding(tmp_path: Path, monkeypatch):

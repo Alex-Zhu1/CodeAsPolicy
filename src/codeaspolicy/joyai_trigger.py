@@ -51,6 +51,21 @@ DEFAULT_VLLM_API_BASE = "http://127.0.0.1:18061/v1"
 DEFAULT_SERVED_MODEL = "JoyAI-VL-Interaction"
 DEFAULT_TRIGGER_PORT = 18002
 DEFAULT_TRIGGER_URL = f"http://127.0.0.1:{DEFAULT_TRIGGER_PORT}/trigger"
+DEFAULT_MAX_PIXELS = 512000
+DEFAULT_ALERT_PROB_THRESHOLD = 0.02
+
+PROACTIVE_VERIFY_SYSTEM_PROMPT = (
+    "You are a precision robotic manipulation safety monitor inspecting synchronized "
+    "camera views (cam_head, cam_left_wrist, cam_right_wrist) right after a robot action. "
+    "Check whether a concrete physical execution problem is visible right now: "
+    "(1) missed or empty grasp when the gripper closed without holding the target object, "
+    "(2) held object slipped, twisted loose, or dropped from the fingers, "
+    "(3) arm or held tool collided with or snagged on a container wall/obstacle, or "
+    "(4) placed object rests crookedly on a rim/lip/divider or overhangs outside its matching recess. "
+    "If YES, output '</response> ALERT: <concise factual issue and corrective hint for Python code>'. "
+    "If execution is genuinely normal (approaching cleanly, securely holding the object, or "
+    "properly seated flat inside its recess), output ONLY '</silence>'."
+)
 
 SILENCE_TOKEN = "</silence>"
 RESPONSE_TOKEN = "</response>"
@@ -391,8 +406,8 @@ def image_ref_to_data_url(url_or_path: str, *, max_pixels: int = 307200) -> str:
 def compose_multiview_data_url(
     views: list[tuple[str, str]],
     *,
-    panel_height: int = 384,
-    max_pixels: int = 614400,
+    panel_height: int = 448,
+    max_pixels: int = DEFAULT_MAX_PIXELS,
 ) -> str:
     """Stitch [(camera_name, path_or_data_url), ...] into one labeled multi-view frame."""
     if not views:
@@ -610,22 +625,107 @@ def _score_multi_choice_from_chat(
     return dict(zip(candidate_keys, probs, strict=True))
 
 
+def _format_proprio_line(proprio: dict[str, Any] | None) -> str:
+    """Render compact proprioceptive / controller telemetry for the streaming prompt."""
+    if not isinstance(proprio, dict) or not proprio:
+        return ""
+    bits: list[str] = []
+    tool = proprio.get("tool")
+    if tool:
+        steps = proprio.get("executed_steps")
+        bits.append(f"tool={tool}" + (f"({steps} steps)" if steps is not None else ""))
+    for key in (
+        "arm", "status", "stop_reason", "motion_event", "stalled",
+        "table_contact_stalled", "holding", "closed_opening",
+        "retained_closure", "left_opening", "right_opening",
+    ):
+        val = proprio.get(key)
+        if val is not None and val != "":
+            bits.append(f"{key}={val}")
+    return f"[Robot Action Telemetry: {', '.join(bits)}]" if bits else ""
+
+
+def _is_proprio_suspicious(proprio: dict[str, Any] | None) -> tuple[bool, str]:
+    """Detect controller/gripper outcomes that warrant a visual anomaly check."""
+    if not isinstance(proprio, dict) or not proprio:
+        return False, ""
+    tool = str(proprio.get("tool") or "")
+    closed = proprio.get("closed")
+    holding = proprio.get("holding")
+    closed_op = proprio.get("closed_opening")
+    retained = proprio.get("retained_closure")
+    if tool in ("delta_grasp", "grip", "set_gripper"):
+        if closed is True and holding is False:
+            return True, "gripper_closed_not_holding"
+        if isinstance(closed_op, (int, float)) and closed_op <= 0.015:
+            return True, f"near_zero_closed_opening({closed_op})"
+        if retained is False and closed is True:
+            return True, "closure_lost_during_lift"
+    if proprio.get("stalled") is True and not proprio.get("table_contact_stalled"):
+        return True, "unexpected_contact_or_stall"
+    stop_reason = str(proprio.get("stop_reason") or "")
+    if stop_reason and (
+        stop_reason in (
+            "contact_or_stall",
+            "approach_not_reached",
+            "alignment_tolerance_not_met",
+            "final_target_not_reached",
+            "lift_not_reached",
+        )
+        or "tracking_error" in stop_reason
+    ):
+        return True, f"stop_reason:{stop_reason}"
+    if proprio.get("motion_event") == "motion_incomplete":
+        return True, "motion_incomplete"
+    return False, ""
+
+
 class JoyAIStreamSession:
     """Per-episode stateful streaming buffer mirroring JoyAI live_adapter.py."""
 
-    def __init__(self, session_id: str, *, max_window_turns: int = 16, frame_seconds: float = 1.0):
+    def __init__(
+        self,
+        session_id: str,
+        *,
+        max_window_turns: int = 10,
+        frame_seconds: float = 1.0,
+        alert_prob_threshold: float = DEFAULT_ALERT_PROB_THRESHOLD,
+    ):
         self.session_id = session_id
         self.max_window_turns = max_window_turns
         self.frame_seconds = frame_seconds
+        self.alert_prob_threshold = alert_prob_threshold
         self.lock = threading.Lock()
         self.turn_count = 0
         self.frame_count = 0
+        self.epoch_t0: float | None = None
+        self.last_t_sec: float = -0.1
         self.current_query: str | None = None
         self.query_start_time: str | None = None
         self.query_injected_in_window = False
         self.messages: list[dict[str, Any]] = []
         self.qa_history: list[dict[str, Any]] = []
         self.event_summaries: list[str] = []
+
+    def _resolve_stream_seconds(
+        self, step_id: int | None, timestamp_s: float | None
+    ) -> float:
+        """Convert step_id or wall timestamp into OOD-free monotonic relative video seconds."""
+        if isinstance(step_id, (int, float)) and not isinstance(step_id, bool) and math.isfinite(step_id):
+            raw_t = max(0.0, float(step_id) / 25.0)
+        elif timestamp_s is not None and math.isfinite(timestamp_s):
+            ts = float(timestamp_s)
+            if abs(ts) > 1e6:  # Rebase Unix epoch timestamps relative to session start
+                if self.epoch_t0 is None:
+                    self.epoch_t0 = ts
+                raw_t = max(0.0, ts - self.epoch_t0)
+            else:
+                raw_t = max(0.0, ts)
+        else:
+            raw_t = self.frame_count * self.frame_seconds
+        t_sec = round(max(self.last_t_sec + 0.1 if self.last_t_sec >= 0.0 else 0.0, raw_t), 1)
+        self.last_t_sec = t_sec
+        return t_sec
 
     def step_stream(
         self,
@@ -635,21 +735,18 @@ class JoyAIStreamSession:
         query: str,
         step_id: int | None = None,
         timestamp_s: float | None = None,
+        proprio: dict[str, Any] | None = None,
         multiview_mode: str = "composite",
-        max_pixels: int = 614400,
+        max_pixels: int = DEFAULT_MAX_PIXELS,
         allow_delegation: bool = True,
+        alert_prob_threshold: float | None = None,
+        enable_probe: bool = True,
         temperature: float = 0.0,
         max_tokens: int = 96,
     ) -> dict[str, Any]:
         with self.lock:
-            t_sec = (
-                float(timestamp_s)
-                if timestamp_s is not None and math.isfinite(timestamp_s)
-                else self.frame_count * self.frame_seconds
-            )
+            t_sec = self._resolve_stream_seconds(step_id, timestamp_s)
             time_marker = f"{t_sec:.1f} seconds"
-            if step_id is not None:
-                time_marker = f"{t_sec:.1f} seconds"
 
             normalized_query = (query or "").strip()
             query_changed = normalized_query and normalized_query != self.current_query
@@ -682,18 +779,26 @@ class JoyAIStreamSession:
                     })
                     self.query_injected_in_window = True
 
-            user_content.append({"type": "text", "text": f"<{time_marker}>"})
+            proprio_line = _format_proprio_line(proprio)
+            marker_text = f"<{time_marker}>" + (f" {proprio_line}" if proprio_line else "")
+            user_content.append({"type": "text", "text": marker_text})
+            latest_image_blocks: list[dict[str, Any]] = []
             if multiview_mode == "composite":
                 data_url = compose_multiview_data_url(views, max_pixels=max_pixels)
-                user_content.append({"type": "image_url", "image_url": {"url": data_url}})
+                img_block = {"type": "image_url", "image_url": {"url": data_url}}
+                user_content.append(img_block)
+                latest_image_blocks.append(img_block)
                 self.frame_count += 1
             else:
                 for cam_name, ref in views:
-                    user_content.append({"type": "text", "text": f"[{cam_name}]"})
-                    user_content.append({
+                    lbl_block = {"type": "text", "text": f"[{cam_name}]"}
+                    img_block = {
                         "type": "image_url",
                         "image_url": {"url": image_ref_to_data_url(ref, max_pixels=max_pixels)},
-                    })
+                    }
+                    user_content.append(lbl_block)
+                    user_content.append(img_block)
+                    latest_image_blocks.extend([lbl_block, img_block])
                     self.frame_count += 1
 
             self.messages.append({"role": "user", "content": user_content})
@@ -730,6 +835,68 @@ class JoyAIStreamSession:
                 chat_res["text"],
                 top_logprobs=chat_res["top_logprobs"],
             )
+
+            # Logprob-calibrated & proprio-guided anomaly probe to overcome human-video silence bias
+            eff_thresh = (
+                float(alert_prob_threshold)
+                if alert_prob_threshold is not None
+                else self.alert_prob_threshold
+            )
+            p_trig0 = decision.get("trigger_prob")
+            suspicious_proprio, proprio_reason = _is_proprio_suspicious(proprio)
+            prob_spiked = (
+                p_trig0 is not None and eff_thresh > 0.0 and p_trig0 >= eff_thresh
+            )
+            if enable_probe and decision["action"] == "silence" and (prob_spiked or suspicious_proprio):
+                probe_reasons: list[str] = []
+                if prob_spiked:
+                    probe_reasons.append(f"trigger_prob={p_trig0:.4f}>={eff_thresh:.4f}")
+                if suspicious_proprio:
+                    probe_reasons.append(proprio_reason)
+                probe_prompt = (
+                    f"{self.current_query or ''}\n"
+                    f"Latest frame: <{time_marker}> {proprio_line}\n"
+                    f"Verification trigger: {', '.join(probe_reasons)}.\n"
+                    "Inspect all camera panels carefully right now: did a grasp miss/close empty, "
+                    "did an object slip/drop, did the arm/tool snag a container wall, or is a "
+                    "placed object overhanging a rim/divider? Reply '</response> ALERT: ...' "
+                    "ONLY if visually confirmed, else '</silence>'."
+                ).strip()
+                probe_msgs = [
+                    {"role": "system", "content": PROACTIVE_VERIFY_SYSTEM_PROMPT},
+                    {
+                        "role": "user",
+                        "content": [*latest_image_blocks, {"type": "text", "text": probe_prompt}],
+                    },
+                ]
+                tp0 = time.perf_counter()
+                probe_res = backend.chat(
+                    probe_msgs,
+                    max_tokens=64,
+                    temperature=0.0,
+                    top_p=1.0,
+                    skip_special_tokens=False,
+                    logprobs=True,
+                    top_logprobs=10,
+                )
+                probe_ms = round((time.perf_counter() - tp0) * 1000.0, 2)
+                vllm_ms = round(vllm_ms + probe_ms, 2)
+                probe_dec = parse_joyai_output(
+                    probe_res["text"],
+                    top_logprobs=probe_res["top_logprobs"],
+                )
+                decision["probe_triggered"] = True
+                decision["probe_reason"] = ",".join(probe_reasons)
+                decision["initial_trigger_prob"] = p_trig0
+                if probe_dec["action"] in ("response", "delegate") and probe_dec["trigger_kind"] in (
+                    "anomaly",
+                    "delegate",
+                ):
+                    probe_dec["probe_triggered"] = True
+                    probe_dec["probe_reason"] = ",".join(probe_reasons)
+                    probe_dec["initial_trigger_prob"] = p_trig0
+                    decision = probe_dec
+
             # Store normalized assistant turn in streaming history (exact JoyAI protocol)
             self.messages.append({"role": "assistant", "content": decision["normalized"]})
             if decision["should_interrupt"]:
@@ -758,13 +925,15 @@ class JoyAITriggerEngine:
         self,
         backend: VLLMChatBackend,
         *,
-        max_pixels: int = 307200,
+        max_pixels: int = DEFAULT_MAX_PIXELS,
         multiview_mode: str = "composite",
+        alert_prob_threshold: float = DEFAULT_ALERT_PROB_THRESHOLD,
         max_workers: int = 6,
     ):
         self.backend = backend
         self.max_pixels = max_pixels
         self.multiview_mode = multiview_mode
+        self.alert_prob_threshold = alert_prob_threshold
         self.max_workers = max_workers
         self._sessions_lock = threading.Lock()
         self.sessions: dict[str, JoyAIStreamSession] = {}
@@ -775,7 +944,7 @@ class JoyAITriggerEngine:
         with self._sessions_lock:
             sess = self.sessions.get(safe)
             if sess is None:
-                sess = JoyAIStreamSession(safe)
+                sess = JoyAIStreamSession(safe, alert_prob_threshold=self.alert_prob_threshold)
                 self.sessions[safe] = sess
             return sess
 
@@ -825,9 +994,16 @@ class JoyAITriggerEngine:
             query=query,
             step_id=packet.get("step_id"),
             timestamp_s=packet.get("timestamp_s"),
+            proprio=packet.get("proprio") if isinstance(packet.get("proprio"), dict) else None,
             multiview_mode=str(packet.get("multiview_mode") or self.multiview_mode),
             max_pixels=int(packet.get("max_pixels") or self.max_pixels),
             allow_delegation=allow_delegation,
+            alert_prob_threshold=(
+                float(packet["alert_prob_threshold"])
+                if packet.get("alert_prob_threshold") is not None
+                else None
+            ),
+            enable_probe=bool(packet.get("enable_probe", True)),
             temperature=float(packet.get("temperature", 0.0)),
             max_tokens=int(packet.get("max_tokens", 96)),
         )
@@ -1111,7 +1287,13 @@ def add_serve_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--api-key", default=setting("JOYAI_API_KEY", "EMPTY"))
     parser.add_argument("--timeout-s", type=float, default=60.0)
-    parser.add_argument("--max-pixels", type=int, default=307200)
+    parser.add_argument("--max-pixels", type=int, default=DEFAULT_MAX_PIXELS)
+    parser.add_argument(
+        "--alert-prob-threshold",
+        type=float,
+        default=float(setting("JOYAI_ALERT_PROB_THRESHOLD", DEFAULT_ALERT_PROB_THRESHOLD)),
+        help="First-token P(</response>) threshold triggering visual anomaly verification probe",
+    )
     parser.add_argument(
         "--multiview-mode",
         choices=("composite", "separate"),
@@ -1130,6 +1312,7 @@ def run_server(args: argparse.Namespace) -> int:
         backend,
         max_pixels=args.max_pixels,
         multiview_mode=args.multiview_mode,
+        alert_prob_threshold=args.alert_prob_threshold,
     )
     with ThreadingHTTPServer((args.host, args.port), make_joyai_http_handler(engine)) as server:
         print(

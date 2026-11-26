@@ -114,6 +114,43 @@ def test_codex_context_config_reads_home_and_env(tmp_path, monkeypatch):
     values = _codex_context_config(str(home))
     assert values["model_auto_compact_token_limit"] == 80000
     assert values["source"] == "CODEX_AUTO_COMPACT_TOKEN_LIMIT"
+    assert values["compact_prompt_source"] == "default_robot_image_currency"
+
+
+def test_codex_argv_injects_image_currency_compact_prompt_and_respects_overrides(
+    tmp_path, monkeypatch
+):
+    from codeaspolicy.play import DEFAULT_CODEX_COMPACT_PROMPT
+
+    monkeypatch.delenv("CODEX_COMPACT_PROMPT", raising=False)
+    common = dict(
+        codex_bin="codex",
+        model="gpt-6-astra",
+        reasoning_effort="high",
+        mcp_url="http://127.0.0.1:1/mcp",
+        workspace=tmp_path,
+        last_message=tmp_path / "last.md",
+        images=[],
+        base_url=None,
+        api_key_env=None,
+    )
+    argv_default = _codex_argv(**common)
+    assert f"compact_prompt={json.dumps(DEFAULT_CODEX_COMPACT_PROMPT)}" in argv_default
+    assert "Ignore and discard ALL historical camera image observations" in DEFAULT_CODEX_COMPACT_PROMPT
+
+    # Home config.toml with explicit compact_prompt suppresses default CLI override
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    (home / "config.toml").write_text('compact_prompt = "custom home prompt"\n')
+    argv_home = _codex_argv(**common, codex_home=str(home))
+    assert not any(arg.startswith("compact_prompt=") for arg in argv_home)
+    assert _codex_context_config(str(home))["compact_prompt_source"] == "config.toml"
+
+    # Environment variable CODEX_COMPACT_PROMPT overrides both
+    monkeypatch.setenv("CODEX_COMPACT_PROMPT", "env compact prompt")
+    argv_env = _codex_argv(**common, codex_home=str(home))
+    assert 'compact_prompt="env compact prompt"' in argv_env
+    assert _codex_context_config(str(home))["compact_prompt_source"] == "CODEX_COMPACT_PROMPT"
 
 
 def test_usage_from_rollouts_counts_compactions(tmp_path):

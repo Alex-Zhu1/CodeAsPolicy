@@ -1,0 +1,216 @@
+"""Unit tests for MCP JPEG image transport guard and the Slim Orthogonal API."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import re
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from codeaspolicy import TaskCard, api_reference, get_adapter, knowledge_text, render_prompt
+from codeaspolicy.arms import MAX_MCP_RESULT_BYTES, ArmResult, ArmToolkit
+from codeaspolicy.play import build_prompt
+from codeaspolicy.robodojo import Blocked, Dropped, Move, NotExecuted, WorldSpot
+from tests.test_robodojo_trajectory import station
+
+
+def _noisy_png_bytes(width: int = 640, height: int = 480, seed: int = 0) -> bytes:
+    rng = np.random.default_rng(seed)
+    arr = rng.integers(0, 256, size=(height, width, 3), dtype=np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(arr).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_arm_result_transcodes_png_to_jpeg_and_stays_under_mcp_budget():
+    # 4 textured 640x480 PNGs are > 3.5 MB as lossless PNG base64 (well above Codex's 1 MiB cliff).
+    raw_pngs = [_noisy_png_bytes(640, 480, seed=i) for i in range(4)]
+    assert sum(len(p) for p in raw_pngs) > 2_000_000
+
+    res = ArmResult({"cell": 1, "stdout": "ok\n", "stderr": ""}, images=raw_pngs)
+    blocks = res.content_blocks
+    assert blocks[0]["type"] == "text"
+    img_blocks = blocks[1:]
+    assert len(img_blocks) == 4
+    total_wire = len(json.dumps(blocks))
+    assert total_wire < MAX_MCP_RESULT_BYTES, f"wire size {total_wire} exceeded {MAX_MCP_RESULT_BYTES}"
+    for b in img_blocks:
+        assert b["source"]["media_type"] == "image/jpeg"
+        decoded = base64.b64decode(b["source"]["data"])
+        assert decoded.startswith(b"\xff\xd8\xff")
+
+    # Even 8 large 960x720 noisy images stay strictly below MAX_MCP_RESULT_BYTES (768 KiB).
+    eight_huge = [_noisy_png_bytes(960, 720, seed=10 + i) for i in range(8)]
+    blocks_8 = ArmResult({"cell": 2, "stdout": "many\n"}, images=eight_huge).content_blocks
+    assert len(json.dumps(blocks_8)) < MAX_MCP_RESULT_BYTES
+
+    # Non-image synthetic unit-test bytes fall back cleanly without crashing.
+    synth = ArmResult({"cell": 3}, images=[b"png"]).content_blocks
+    assert synth[1]["source"]["media_type"] == "image/png"
+    assert base64.b64decode(synth[1]["source"]["data"]) == b"png"
+
+
+def test_slim_api_surface_prunes_ceremony_and_cuts_prompt_size(monkeypatch):
+    monkeypatch.delenv("CODEASPOLICY_API_PROFILE", raising=False)
+    card = TaskCard(
+        suite="arx_x5",
+        task="store_tools_in_toolbox",
+        seed=0,
+        task_language="Place each tool into its matching position in the toolbox, then reset the robot arm.",
+        object_names=[],
+        robot="robodojo_xpl_rgb",
+        max_env_steps=900,
+    )
+    cls = get_adapter("robodojo_xpl_rgb").robot_cls
+
+    intent_prompt = build_prompt(
+        "cells", card, budget_s=5400, max_programs=None, primitives="no-sam", api_profile="intent"
+    )
+    slim_prompt = build_prompt(
+        "cells", card, budget_s=5400, max_programs=None, primitives="no-sam", api_profile="slim"
+    )
+    slim_ref = api_reference(cls, primitives="no-sam", api_profile="slim")
+    slim_know = knowledge_text("robodojo_xpl_rgb", primitives="no-sam", api_profile="slim")
+    bundle = render_prompt(card, budget_s=5400, primitives="no-sam", api_profile="slim")
+
+    assert len(slim_ref) < 9_000, f"slim_ref too big: {len(slim_ref)}"
+    assert len(slim_prompt) < len(intent_prompt) - 20_000, (
+        f"expected >20k savings: slim={len(slim_prompt)} vs intent={len(intent_prompt)}"
+    )
+    assert "Nothing reports" not in slim_prompt
+    assert "Nothing reports" not in bundle.system
+
+    exposed = re.findall(r"^robo\.([a-zA-Z0-9_]+)", slim_ref, flags=re.M)
+    assert set(exposed) == {
+        "task",
+        "state",
+        "image",
+        "camera",
+        "look",
+        "to_world",
+        "to_pixel",
+        "stereo_elevation",
+        "match_cavities",
+        "goto",
+        "gripper",
+        "home",
+        "wait",
+    }
+    for hidden in (
+        "execute_motion",
+        "resume_motion",
+        "motion_status",
+        "snapshot",
+        "require_current",
+        "perception_is_current",
+        "action_receipt",
+        "reconcile",
+        "ik",
+        "ik_both",
+        "fk",
+        "pose_from_axes",
+        "nudge",
+        "delta_grasp",
+        "align_feature",
+        "show",
+        "crop_grid",
+    ):
+        assert f"robo.{hidden}(" not in slim_ref
+    assert "# Execution plan" not in slim_prompt
+    assert "request_id" not in slim_prompt
+    assert "NotExecuted" in slim_ref and "Blocked" in slim_ref and "Dropped" in slim_ref
+    assert "gentle=True" in slim_know and "contact=True" in slim_know
+
+
+def test_slim_goto_gripper_look_to_world_and_slip_early_stop(tmp_path):
+    env, robo, _ = station(tmp_path)
+    robo._max_env_steps = 900
+
+    # 1. Zero-ceremony perception: to_world (plane + triangulation) and to_pixel.
+    spot_plane = robo.to_world("head", (240, 320), z=0.765)
+    assert isinstance(spot_plane, WorldSpot)
+    x, y, z = spot_plane
+    assert abs(z - 0.765) < 1e-6
+    rc_back = robo.to_pixel((x, y, z), "cam_head")
+    assert rc_back is not None
+    assert abs(rc_back[0] - 240.0) < 1.5 and abs(rc_back[1] - 320.0) < 1.5
+
+    rc_rw = robo.to_pixel((x, y, z), "right_wrist")
+    if rc_rw is not None:
+        spot_tri = robo.to_world("head", (240, 320), pair=("right_wrist", rc_rw), max_miss_m=0.05)
+        assert spot_tri.method == "triangulate"
+        assert np.linalg.norm(np.asarray(spot_tri.xyz) - np.asarray((x, y, z))) < 0.015
+
+    # 2. dry_run=True checks reachability in 0 native steps without raising NotExecuted.
+    steps_0 = len(env.actions)
+    st0 = robo.state()
+    dry_ok = robo.goto("right", st0.right.tcp_pos, by=(0.0, 0.0, -0.02), dry_run=True)
+    assert isinstance(dry_ok, Move) and dry_ok.dry_run and len(env.actions) == steps_0
+    dry_bad = robo.goto("right", (0.0, 0.95, 1.45), pitch=90, dry_run=True)
+    assert dry_bad.dry_run and not dry_bad.reached and len(env.actions) == steps_0
+
+    # 3. Unreachable live goto raises NotExecuted in 0 steps with alternatives/reason.
+    with pytest.raises(NotExecuted):
+        robo.goto("right", (0.0, 0.95, 1.45), pitch=90)
+    assert len(env.actions) == steps_0
+
+    # 4. Dropped fuse: simulate holding an object (opening=0.22 under close command) that slips
+    #    out (opening drops to 0.0) on step 2 of a 12-cm lateral transport.
+    env.grips["right"] = 0.22
+    robo.gripper("right", "close")  # records close command; mock env may change opening so reset to 0.22
+    env.grips["right"] = 0.22
+    orig_take = env.take_action
+    call_counter = {"n": 0}
+
+    def slipping_take(action):
+        orig_take(action)
+        call_counter["n"] += 1
+        env.grips["right"] = 0.22 if call_counter["n"] < 2 else 0.0
+
+    env.take_action = slipping_take
+    try:
+        cur = robo.state().right.tcp_pos
+        with pytest.raises(Dropped) as drop_info:
+            robo.goto("right", (cur[0], cur[1] + 0.08, cur[2]), gentle=True)
+        assert "DROPPED" in str(drop_info.value)
+        # Early stop must abort right after the 2-step slip streak instead of running 20+ steps!
+        assert call_counter["n"] <= 5, f"expected early stop on slip, took {call_counter['n']} steps"
+    finally:
+        env.take_action = orig_take
+
+    # 5. ArmToolkit in slim + pure mode requires no request_id and emits concise JSON + JPEG look().
+    kit = ArmToolkit(
+        robo,
+        arm="cells",
+        workspace=tmp_path / "ws",
+        images="on-demand",
+        feedback="pure",
+        api_profile="slim",
+    )
+    spec = kit.get_tools_spec()
+    assert "request_id" not in spec[0]["input_schema"]["properties"]
+    assert spec[0]["input_schema"]["required"] == ["code"]
+
+    out = kit.execute_tool(
+        "python",
+        {
+            "code": (
+                "im = robo.look(['head', 'right_wrist'], tile=True, grid=True, "
+                "marks=[('world', (0.0, -0.1, 0.765), 'origin')])\n"
+                "print('shape:', im.shape)"
+            )
+        },
+        trace_context={"transport": "mcp"},
+    )
+    assert not out.is_error
+    blocks = out.content_blocks
+    payload = json.loads(blocks[0]["text"])
+    assert "shape:" in payload["stdout"]
+    assert "steps_left" in payload
+    assert "execution_plan" not in payload and "handoff" not in payload and "execution" not in payload
+    assert blocks[1]["type"] == "image"
+    assert blocks[1]["source"]["media_type"] == "image/jpeg"

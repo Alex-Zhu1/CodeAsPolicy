@@ -76,6 +76,31 @@ HOME_TOL_RAD = 0.01
 # ---------------------------------------------------------------------------
 
 
+class NotExecuted(ToolError):
+    """Target pose or path was rejected before moving (0 steps used; inspect alternatives)."""
+
+    def __init__(self, message: str, *, tool: str = "goto"):
+        super().__init__(tool, message)
+
+
+class Blocked(ToolError):
+    """Non-contact motion stalled/stopped short, or gripper failed to open clear."""
+
+    def __init__(self, message: str, *, tool: str = "goto"):
+        super().__init__(tool, message)
+
+
+class Dropped(ToolError):
+    """Held object slipped from the gripper during transport (trajectory stopped early)."""
+
+    def __init__(self, message: str, *, tool: str = "goto"):
+        super().__init__(tool, message)
+
+
+def _fmt_xyz(xyz: Sequence[float]) -> str:
+    return "(" + ", ".join(f"{float(v):.3f}" for v in xyz) + ")"
+
+
 @dataclass(frozen=True)
 class ArmState:
     """Arm snapshot: ``tcp_pos`` [x,y,z] m (0.145 m ahead of ``eef_pos``); ``pitch``/``yaw``/``roll`` deg (pitch 90 down -> yaw sets jaw line); ``gripper`` 1.0 open / 0.0 closed; ``joints`` 6 rad."""
@@ -89,6 +114,13 @@ class ArmState:
     gripper: float
     joints: tuple[float, ...]
 
+    def __repr__(self) -> str:
+        return (
+            f"ArmState(tcp={_fmt_xyz(self.tcp_pos)}, "
+            f"pitch={self.pitch:.1f}, yaw={self.yaw:.1f}, roll={self.roll:.1f}, "
+            f"gripper={self.gripper:.2f})"
+        )
+
 
 @dataclass(frozen=True)
 class State:
@@ -99,6 +131,8 @@ class State:
     left: ArmState
     right: ArmState
     truncated: bool
+    observation_id: str | None = None
+    remaining_steps: int | None = None
 
     def arm(self, name: str) -> ArmState:
         if name == "left":
@@ -107,15 +141,27 @@ class State:
             return self.right
         raise ValueError("arm must be 'left' or 'right'")
 
+    def __repr__(self) -> str:
+        left_s = (
+            f"left={_fmt_xyz(self.left.tcp_pos)} "
+            f"p={self.left.pitch:.0f} y={self.left.yaw:.0f} r={self.left.roll:.0f} "
+            f"open={self.left.gripper:.2f}"
+        )
+        right_s = (
+            f"right={_fmt_xyz(self.right.tcp_pos)} "
+            f"p={self.right.pitch:.0f} y={self.right.yaw:.0f} r={self.right.roll:.0f} "
+            f"open={self.right.gripper:.2f}"
+        )
+        rem = f"  [{self.remaining_steps} steps left]" if self.remaining_steps is not None else ""
+        return f"State(step={self.step}, {left_s}, {right_s}){rem}"
+
 
 @dataclass(frozen=True)
 class Move:
-    """Outcome of ``move_to`` (motion status, not task success).
+    """Outcome of ``goto`` / ``move_to`` (motion status, not task success).
 
-    reached: within 0.01 m / 5 deg without tracking interruption.
-    status: completed | rejected (0 steps) | partial.
-    planned_path / path: "line" or "joint" (path is None if 0 steps).
-    stop_reason / ik_error / note: refusal or stop detail; blocked flags >5 mm lag (not force).
+    reached: within 0.01 m / 5 deg without tracking interruption or drop.
+    status: completed | rejected (0 steps) | partial | planned (dry_run).
     """
 
     arm: str
@@ -139,6 +185,47 @@ class Move:
     planned_path: str | None = None
     stop_reason: str | None = None
     tracking: dict | None = None
+    dropped: bool = False
+    dry_run: bool = False
+    lag_mm: float = 0.0
+    remaining_steps: int | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.reached and not self.blocked and not self.dropped
+
+    def __repr__(self) -> str:
+        pose = f"{_fmt_xyz(self.final_xyz)} pitch {self.pitch:.0f} yaw {self.yaw:.0f} roll {self.roll:.0f}"
+        goal = _fmt_xyz(self.target_xyz)
+        left = f"  [{self.remaining_steps} steps left]" if self.remaining_steps is not None else ""
+        err_mm = self.dist_to_target_m * 1000.0 if math.isfinite(self.dist_to_target_m) else math.nan
+        err_deg = self.orientation_error_deg if math.isfinite(self.orientation_error_deg) else 0.0
+        if self.dry_run:
+            verdict = (
+                f"reachable, {self.steps_used} steps ({self.planned_path or 'auto'})"
+                if self.status == "planned"
+                else f"NOT reachable ({self.ik_error or self.stop_reason or 'rejected'})"
+            )
+            lines = [f"Move {self.arm} (dry run): {verdict}  target {goal}{left}"]
+        elif self.steps_used == 0 and not self.reached:
+            why = self.ik_error or self.note or self.stop_reason or "rejected"
+            lines = [f"Move {self.arm}: NOT executed — target {goal} ({why}){left}"]
+        elif self.dropped:
+            lines = [f"Move {self.arm}: DROPPED — at {pose}  {self.steps_used} steps{left}"]
+        elif self.reached and not self.blocked:
+            lines = [
+                f"Move {self.arm}: at {pose}  ±{err_mm:.0f} mm {err_deg:.0f}°  "
+                f"{self.steps_used} steps ({self.path or 'auto'}){left}"
+            ]
+        else:
+            tag = "BLOCKED" if (self.blocked or self.stop_reason == "tracking_error") else "short of target"
+            lines = [
+                f"Move {self.arm}: {tag} — at {pose}, {err_mm:.0f} mm / {err_deg:.0f}° "
+                f"from {goal}  {self.steps_used} steps{left}"
+            ]
+        if self.note and not (self.steps_used == 0 and self.note in lines[0]):
+            lines.append(f"  note: {self.note}")
+        return "\n".join(lines)
 
 
 @dataclass(frozen=True)
@@ -153,6 +240,14 @@ class Home:
     stop_reason: str | None = None
     note: str | None = None
     clearance_retreat_m: dict[str, float] = field(default_factory=dict)
+
+    def __repr__(self) -> str:
+        tag = "reached" if self.reached else f"incomplete ({self.stop_reason or 'short'})"
+        base = (
+            f"Home {self.arm}: {tag} (max_err={self.max_joint_error_rad:.3f} rad)  "
+            f"{self.steps_used} steps"
+        )
+        return f"{base}\n  note: {self.note}" if self.note else base
 
 
 @dataclass(frozen=True)
@@ -170,10 +265,14 @@ class Wait:
     remaining_steps: int | None
     truncated: bool
 
+    def __repr__(self) -> str:
+        left = f"  [{self.remaining_steps} steps left]" if self.remaining_steps is not None else ""
+        return f"Wait: {self.steps_used} steps (still={self.still}){left}"
+
 
 @dataclass(frozen=True)
 class Gripper:
-    """Outcome of ``set_gripper``.
+    """Outcome of ``gripper`` / ``set_gripper``.
 
     opening: 1.0 open, 0.0 closed. holding: opening > 0.01 after close (verify visually).
     width_m: estimated held width (m) after close, else None. ``arms`` holds per-arm dicts.
@@ -189,6 +288,59 @@ class Gripper:
     step_limit: int | None
     truncated: bool
     arms: dict[str, Any] = field(default_factory=dict)
+
+    def __repr__(self) -> str:
+        rem = (
+            f"  [{max(0, self.step_limit - self.step)} steps left]"
+            if self.step is not None and self.step_limit is not None
+            else ""
+        )
+        if self.commanded in ("closed", "close"):
+            if self.holding and self.width_m is not None:
+                desc = f"closed on ~{self.width_m * 100:.1f} cm (holding, opening {self.opening:.2f})"
+            elif self.holding:
+                desc = f"closed (holding, opening {self.opening:.2f})"
+            else:
+                desc = (
+                    f"closed fully (empty, opening {self.opening:.2f} — "
+                    "thin <3.5mm parts need visual check)"
+                )
+        else:
+            gap_cm = (0.0023 + 0.1091 * self.opening) * 100.0
+            desc = f"{self.commanded} {self.opening:.2f} (~{gap_cm:.1f} cm gap)"
+        return f"Gripper {self.arm}: {desc}  {self.steps_used} steps{rem}"
+
+
+@dataclass(frozen=True)
+class WorldSpot(PerceptionResult):
+    """3D world point from ``to_world`` (supports ``.xyz`` or ``x, y, z = spot``)."""
+
+    xyz: tuple[float, float, float]
+    camera: str
+    pixel: tuple[float, float]
+    method: str
+    miss_m: float | None = None
+    z_plane: float | None = None
+    provenance: dict[str, Any] | None = field(default=None, kw_only=True)
+
+    def __iter__(self):
+        return iter(self.xyz)
+
+    def __getitem__(self, idx: int) -> float:
+        return self.xyz[idx]
+
+    def __repr__(self) -> str:
+        detail = (
+            f"miss={self.miss_m * 1000:.1f}mm"
+            if self.miss_m is not None
+            else f"z={self.z_plane:.3f}m"
+            if self.z_plane is not None
+            else self.method
+        )
+        return (
+            f"WorldSpot({_fmt_xyz(self.xyz)}, {self.method} {detail}, "
+            f"{self.camera}@({self.pixel[0]:.1f}, {self.pixel[1]:.1f}))"
+        )
 
 
 @dataclass(frozen=True)
@@ -713,10 +865,29 @@ def _arm(name: Any) -> str:
     return str(name)
 
 
+_CAMERA_ALIASES: dict[str, str] = {
+    "head": "cam_head",
+    "left_wrist": "cam_left_wrist",
+    "right_wrist": "cam_right_wrist",
+    "left": "cam_left_wrist",
+    "right": "cam_right_wrist",
+}
+
+
 def _camera(name: Any, cameras: tuple[str, ...]) -> str:
     if name not in cameras:
         raise ValueError(f"camera must be one of {cameras}, got {name!r}")
     return str(name)
+
+
+def _resolve_camera(name: Any, cameras: tuple[str, ...]) -> str:
+    if name in cameras:
+        return str(name)
+    if isinstance(name, str):
+        mapped = _CAMERA_ALIASES.get(name.strip())
+        if mapped in cameras:
+            return mapped
+    raise ValueError(f"camera must be one of {cameras} (or head/left_wrist/right_wrist), got {name!r}")
 
 
 def _command(value: Any, *, allow_keep: bool) -> int:
@@ -898,6 +1069,7 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         Gripper,
         Home,
         Wait,
+        WorldSpot,
         ObjectPose,
         Pick,
         Nudge,
@@ -955,7 +1127,43 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         "preview_delta_grasp",
         "operation_status",
         "resume_operation",
+        "goto",
+        "gripper",
+        "look",
+        "to_world",
+        "to_pixel",
+        "camera",
     })
+    #: Orthogonal Slim API surface (~13 methods; all other methods remain callable at runtime).
+    SLIM_VISIBLE_METHODS: ClassVar[frozenset[str]] = frozenset({
+        "task",
+        "state",
+        "image",
+        "camera",
+        "look",
+        "to_world",
+        "to_pixel",
+        "stereo_elevation",
+        "match_cavities",
+        "locate",
+        "goto",
+        "gripper",
+        "home",
+        "wait",
+    })
+    SLIM_EXCEPTIONS: ClassVar[tuple[type[BaseException], ...]] = (
+        NotExecuted,
+        Blocked,
+        Dropped,
+    )
+    SLIM_DOC_OVERRIDES: ClassVar[dict[str, str]] = {
+        "state": "Current state of both arms (`left`/`right` TCP [x,y,z], `pitch`/`yaw`/`roll` deg, `gripper` 0..1).",
+        "image": "Current RGB `uint8` array `(480, 640, 3)`; pixels are `(row, col)`.",
+        "home": "Lift clear if low and return `'left'`, `'right'`, or `'both'` to start pose (`open_gripper=True` opens first).",
+        "wait": "Hold pose for `steps` native actions (`until_scene_still=True` stops once still).",
+        "stereo_elevation": "0-step height map `z(x, y)` over `(x_min, x_max, y_min, y_max)` from >=2 `robo.state()` views.",
+        "match_cavities": "0-step non-overlapping cavity fit of `name -> (N, 2|3)` world footprints on `elevation`.",
+    }
     #: Concise docstring overrides for inherited mixin methods under ``intent_only=True``.
     INTENT_DOC_OVERRIDES: ClassVar[dict[str, str]] = {
         "execute_motion": (
@@ -1217,6 +1425,217 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
     def artifact(self, name: str, *, step: int = -1) -> bytes:
         """Return raw bytes of a recorded artifact (``cam_head.png``, ``cam_left_wrist.png``, ``cam_right_wrist.png``)."""
         return super().artifact(name, step=step)
+
+    def _auto_observation_id(self) -> str | None:
+        """Return current synchronized observation_id without manual ceremony."""
+        if not self._supports_observation_snapshots:
+            return None
+        try:
+            current = self.perception_is_current()
+        except Exception:
+            current = False
+        try:
+            snap = self.snapshot(refresh=not current)
+            oid = snap.get("observation_id")
+            return str(oid) if oid else None
+        except Exception:
+            return getattr(self, "_latest_observation_id", None)
+
+    def camera(self, camera: str = "cam_head") -> dict[str, Any]:
+        """Current camera calibration dict (``shape``, ``intrinsic_matrix`` 3x3, ``extrinsic_matrix`` 4x4 cam-to-world)."""
+        cam = _resolve_camera(camera, self.CAMERAS)
+        return self.camera_meta(cam, observation_id=self._auto_observation_id())
+
+    def look(
+        self,
+        cams: str | Sequence[str] = "cam_head",
+        *,
+        grid: bool = False,
+        crop: Sequence[int] | None = None,
+        zoom: int = 2,
+        marks: Sequence[Any] = (),
+        tile: bool = False,
+        step_px: int = 25,
+    ) -> Any:
+        """Capture and attach current camera view(s) immediately (0 steps).
+
+        ``cams``: ``'cam_head'``, ``'cam_left_wrist'``, ``'cam_right_wrist'``, ``'all'``, or a list.
+        ``grid=True`` draws ``(row, col)`` rulers; ``crop=(r0, c0, r1, c1)`` + ``zoom`` enlarges a region;
+        ``marks`` draws ``(r, c)``, ``(r, c, 'tag')``, or ``('world', (x,y,z), 'tag')``; ``tile=True`` joins views.
+        """
+        import numpy as np
+        from PIL import Image, ImageDraw
+
+        if isinstance(cams, str):
+            cam_list = list(self.CAMERAS) if cams.strip() == "all" else [_resolve_camera(cams, self.CAMERAS)]
+        elif isinstance(cams, Sequence):
+            cam_list = [_resolve_camera(c, self.CAMERAS) for c in cams]
+            if not cam_list:
+                raise ValueError("cams sequence must not be empty")
+        else:
+            raise ValueError(f"cams must be a camera name, 'all', or sequence, got {cams!r}")
+
+        obs_id = self._auto_observation_id()
+        img_step = -1
+        if obs_id is not None:
+            try:
+                _, img_step = self._camera_snapshot(-1, obs_id)
+            except Exception:
+                img_step = -1
+
+        rendered: list[Any] = []
+        for cam in cam_list:
+            pts_rc: list[tuple[float, float]] = []
+            labels: list[tuple[float, float, str]] = []
+            for idx, item in enumerate(marks):
+                if (
+                    isinstance(item, (tuple, list))
+                    and len(item) >= 2
+                    and item[0] == "world"
+                ):
+                    w_pt = _extract_xyz(item[1], "world mark")
+                    tag = str(item[2]) if len(item) >= 3 else str(idx)
+                    proj = self.project_point(w_pt, camera=cam, observation_id=obs_id)
+                    if proj is not None and proj.in_bounds:
+                        pts_rc.append((proj.row, proj.col))
+                        labels.append((proj.row, proj.col, tag))
+                elif isinstance(item, (tuple, list)) and len(item) == 3 and isinstance(item[2], str):
+                    r_m, c_m = _floats(item[:2], 2, "mark")
+                    pts_rc.append((r_m, c_m))
+                    labels.append((r_m, c_m, item[2]))
+                elif isinstance(item, (tuple, list)) and len(item) == 2:
+                    r_m, c_m = _floats(item, 2, "mark")
+                    pts_rc.append((r_m, c_m))
+                else:
+                    raise ValueError(
+                        "each mark must be (row, col), (row, col, label) or ('world', (x,y,z), label)"
+                    )
+
+            if grid or crop is not None or pts_rc:
+                eff_scale = int(zoom) if crop is not None else 1
+                arr = self.crop_grid(
+                    cam,
+                    box=crop,
+                    step_px=step_px,
+                    points=pts_rc,
+                    scale=max(1, eff_scale),
+                    observation_id=obs_id,
+                )
+                if labels:
+                    pil_img = Image.fromarray(arr)
+                    draw = ImageDraw.Draw(pil_img)
+                    r0 = int(crop[0]) if crop is not None else 0
+                    c0 = int(crop[1]) if crop is not None else 0
+                    h_raw, w_raw = (
+                        (int(crop[2]) - r0, int(crop[3]) - c0)
+                        if crop is not None
+                        else (480, 640)
+                    )
+                    sc = max(1, min(int(eff_scale), 640 // max(1, h_raw, w_raw))) if eff_scale > 1 else 1
+                    for pr, pc, txt in labels:
+                        if txt and not txt.isdigit():
+                            x_c = 36 + int((pc - c0) * sc)
+                            y_c = 26 + int((pr - r0) * sc)
+                            tx = max(36, min(pil_img.width - len(txt) * 6 - 2, x_c + 8))
+                            ty = max(27, min(pil_img.height - 12, y_c - 11))
+                            draw.rectangle([(tx - 1, ty - 1), (tx + len(txt) * 6 + 1, ty + 9)], fill=(0, 0, 0))
+                            draw.text((tx, ty), txt, fill=(255, 240, 96))
+                    arr = np.asarray(pil_img, dtype=np.uint8)
+            else:
+                raw = np.asarray(self.image(cam, step=img_step), dtype=np.uint8)[:, :, :3]
+                arr = raw.copy()
+            rendered.append((cam, arr))
+
+        if tile and len(rendered) > 1:
+            header_h = 22
+            max_h = max(im.shape[0] for _, im in rendered) + header_h
+            total_w = sum(im.shape[1] for _, im in rendered) + 4 * (len(rendered) - 1)
+            canvas = Image.new("RGB", (total_w, max_h), (20, 22, 26))
+            draw = ImageDraw.Draw(canvas)
+            x_off = 0
+            for cam, im in rendered:
+                draw.text((x_off + 6, 4), cam, fill=(230, 235, 245))
+                canvas.paste(Image.fromarray(im), (x_off, header_h))
+                x_off += im.shape[1] + 4
+            tiled = np.asarray(canvas, dtype=np.uint8)
+            cb = getattr(self, "_display_callback", None)
+            if callable(cb):
+                cb(tiled)
+            else:
+                for cam, _ in rendered:
+                    self.show(cam)
+            return tiled
+
+        cb = getattr(self, "_display_callback", None)
+        if callable(cb):
+            for _, im in rendered:
+                cb(im)
+        else:
+            for cam, _ in rendered:
+                self.show(cam)
+        return rendered[0][1] if len(rendered) == 1 else tuple(im for _, im in rendered)
+
+    def to_world(
+        self,
+        camera: str,
+        rc: Sequence[float],
+        *,
+        z: float | None = None,
+        pair: tuple[str, Sequence[float]] | None = None,
+        max_miss_m: float = 0.025,
+        observation_id: str | None = None,
+    ) -> WorldSpot:
+        """Map pixel ``(row, col)`` of ``camera`` to 3D world ``WorldSpot`` (0 steps).
+
+        - ``pair=(cam2, (row2, col2))``: true two-view triangulation (preferred for unknown height; checks ``miss_m <= max_miss_m``).
+        - ``z=0.790``: intersect pixel ray with horizontal plane ``world_z = z`` (default ``0.765`` table top when both ``pair`` and ``z`` are omitted).
+        """
+        cam1 = _resolve_camera(camera, self.CAMERAS)
+        r1, c1 = _floats(rc, 2, "rc")
+        obs_id = observation_id if observation_id is not None else self._auto_observation_id()
+        if pair is not None:
+            if z is not None:
+                raise ValueError("pass either pair=(cam2, rc2) or z=..., not both")
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                raise ValueError("pair must be (camera2, (row2, col2))")
+            cam2 = _resolve_camera(pair[0], self.CAMERAS)
+            tri = self.triangulate(
+                cam1, (r1, c1), cam2, pair[1], observation_id=obs_id, max_miss_m=max_miss_m
+            )
+            return WorldSpot(
+                xyz=tri.xyz,
+                camera=cam1,
+                pixel=(r1, c1),
+                method="triangulate",
+                miss_m=tri.miss_m,
+                provenance=tri.provenance,
+            )
+        plane_z = 0.765 if z is None else float(_floats((z,), 1, "z")[0])
+        pt = self.ray_at_z(r1, c1, z=plane_z, camera=cam1, observation_id=obs_id)
+        return WorldSpot(
+            xyz=pt.xyz,
+            camera=cam1,
+            pixel=(r1, c1),
+            method="plane_z" if z is not None else "table_z",
+            z_plane=plane_z,
+            provenance=pt.provenance,
+        )
+
+    def to_pixel(
+        self,
+        xyz: Any,
+        camera: str = "cam_head",
+        *,
+        observation_id: str | None = None,
+    ) -> tuple[float, float] | None:
+        """Project world ``xyz`` into ``(row, col)`` in ``camera``, or ``None`` if outside image bounds."""
+        cam = _resolve_camera(camera, self.CAMERAS)
+        pt = _extract_xyz(xyz, "xyz")
+        obs_id = observation_id if observation_id is not None else self._auto_observation_id()
+        proj = self.project_point(pt, camera=cam, observation_id=obs_id)
+        if proj is None or not proj.in_bounds:
+            return None
+        return (round(proj.row, 1), round(proj.col, 1))
 
     # -- perception ---------------------------------------------------------
 
@@ -1687,22 +2106,32 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         default_cam = _camera(camera, self.CAMERAS)
         pairs: list[tuple[str, str]] = []
         for item in views:
-            if isinstance(item, str):
+            if isinstance(item, State) and isinstance(item.observation_id, str):
+                pairs.append((default_cam, item.observation_id))
+            elif isinstance(item, str) and (item in self.CAMERAS or item in _CAMERA_ALIASES):
+                cam_i = _resolve_camera(item, self.CAMERAS)
+                cur_oid = self._auto_observation_id()
+                if not cur_oid:
+                    raise ValueError("current observation has no observation_id for stereo_elevation")
+                pairs.append((cam_i, cur_oid))
+            elif isinstance(item, str):
                 pairs.append((default_cam, item))
             elif isinstance(item, Mapping) and isinstance(item.get("observation_id"), str):
                 pairs.append((default_cam, item["observation_id"]))
             elif isinstance(item, (tuple, list)) and len(item) == 2:
-                cam_i = _camera(item[0], self.CAMERAS)
+                cam_i = _resolve_camera(item[0], self.CAMERAS)
                 obs_i = (
                     item[1]
                     if isinstance(item[1], str)
+                    else item[1].observation_id
+                    if isinstance(item[1], State)
                     else item[1].get("observation_id")
                     if isinstance(item[1], Mapping)
                     else None
                 )
                 if not isinstance(obs_i, str) or not obs_i:
                     raise ValueError(
-                        "views tuple must be (camera, observation_id_or_snapshot), "
+                        "views tuple must be (camera, observation_id_or_state), "
                         f"got {item!r}"
                     )
                 pairs.append((cam_i, obs_i))
@@ -2829,6 +3258,186 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
 
         return self._stateful("grip", kwargs, build)
 
+    def goto(
+        self,
+        arm: str = "right",
+        xyz: Any = None,
+        *,
+        by: Sequence[float] | None = None,
+        pitch: float | None = None,
+        yaw: float | None = None,
+        roll: float | None = None,
+        grip: Any = None,
+        path: str = "auto",
+        dry_run: bool = False,
+        contact: bool = False,
+        gentle: bool = False,
+    ) -> Move:
+        """Move ``arm`` (``'left'`` or ``'right'``) finger-pad centre to ``xyz`` and/or relative ``by=(dx, dy, dz)``.
+
+        - ``pitch`` / ``yaw`` / ``roll`` (deg): omitted angles keep current pose (``pitch=90`` down: ``yaw=0`` closes along ``x``, ``90`` along ``y``).
+        - ``grip``: ``'open'``, ``'close'``, ``None`` (keep), or ``0.0..1.0`` (release held items via ``gripper(arm, 'open')`` after arriving).
+        - ``path``: ``'auto'`` | ``'line'`` | ``'swing'``; ``dry_run=True``: 0-step reach check; ``contact=True``: press/seat/push (no ``Blocked``/``Dropped``); ``gentle=True``: slow carry/rotation.
+        Raises ``NotExecuted`` (0 steps + alternatives), ``Blocked``, or ``Dropped``.
+        """
+        if not isinstance(arm, str) or arm not in self.ARMS:
+            raise ValueError(
+                f"arm must be 'left' or 'right' (first argument to goto), got {arm!r}"
+            )
+        if type(dry_run) is not bool or type(contact) is not bool or type(gentle) is not bool:
+            raise ValueError("dry_run, contact and gentle must be bool")
+        mapped_path = "joint" if path == "swing" else path
+        if mapped_path not in ("auto", "line", "joint"):
+            raise ValueError(f"path must be 'auto', 'line' or 'swing', got {path!r}")
+
+        if xyz is None:
+            cur = self.state().arm(arm)
+            base_xyz = cur.tcp_pos
+        elif isinstance(xyz, Pose):
+            base_xyz = xyz.xyz
+            if pitch is None and yaw is None and roll is None:
+                pitch, yaw, roll = gripper_angles(xyz.quat)
+        else:
+            base_xyz = _extract_xyz(xyz, "xyz")
+
+        if by is not None:
+            d = _floats(by, 3, "by")
+            target_xyz = (base_xyz[0] + d[0], base_xyz[1] + d[1], base_xyz[2] + d[2])
+        else:
+            target_xyz = base_xyz
+
+        g_cmd = 0
+        g_open: float | None = None
+        grip_is_open = False
+        if grip is None or grip == "keep":
+            g_cmd = 0
+        elif isinstance(grip, str):
+            low = grip.strip().lower()
+            if low in ("close", "closed"):
+                g_cmd = 1
+            elif low == "open":
+                g_cmd = -1
+                grip_is_open = True
+            else:
+                raise ValueError(
+                    f"grip must be 'open', 'close', 'keep'/None or 0.0..1.0, got {grip!r}"
+                )
+        elif isinstance(grip, (int, float)) and not isinstance(grip, bool):
+            gv = float(grip)
+            if not math.isfinite(gv):
+                raise ValueError(f"grip must be finite, got {grip!r}")
+            if gv == -1.0:
+                g_cmd = -1
+                grip_is_open = True
+            elif 0.0 <= gv <= 1.0:
+                if gv <= 0.01:
+                    g_cmd = 1
+                else:
+                    g_cmd = -1
+                    g_open = gv
+                    grip_is_open = True
+            else:
+                raise ValueError(
+                    f"grip numeric value must be in [0.0, 1.0] (0=close, 1=open), got {grip!r}"
+                )
+        else:
+            raise ValueError(
+                f"grip must be 'open', 'close', 'keep'/None or 0.0..1.0, got {grip!r}"
+            )
+
+        kwargs: dict[str, Any] = {
+            "xyz": list(target_xyz),
+            "arm": arm,
+            "gripper": g_cmd,
+            "path": mapped_path,
+        }
+        if g_open is not None:
+            kwargs["opening"] = g_open
+        if contact:
+            kwargs["contact"] = True
+        if gentle:
+            kwargs["gentle"] = True
+        for name, value in (("pitch", pitch), ("yaw", yaw), ("roll", roll)):
+            angle = _angle(value, name)
+            if angle is not None:
+                kwargs[name] = angle
+
+        if dry_run:
+            p = self._readonly("preview_move_pose", kwargs)
+            p_copy = dict(p, steps_used=int(p.get("planned_steps", 0)), dry_run=True)
+            return self._move(arm, target_xyz, p_copy)
+
+        m = self._stateful("move_pose", kwargs, lambda p: self._move(arm, target_xyz, p))
+        if m.steps_used == 0 and not m.reached:
+            raise NotExecuted(m.ik_error or m.note or m.stop_reason or "target pose rejected")
+        if m.dropped and not contact:
+            raise Dropped(repr(m))
+        if not contact and not m.reached:
+            empty_down = (
+                grip_is_open
+                and math.isfinite(m.start_xyz[2])
+                and target_xyz[2] < m.start_xyz[2] - 0.01
+            )
+            thresh = 0.010 if empty_down else 0.025
+            if m.stop_reason == "tracking_error" or (
+                math.isfinite(m.dist_to_target_m) and m.dist_to_target_m > thresh
+            ):
+                raise Blocked(repr(m))
+        return m
+
+    def gripper(self, arm: str = "right", opening: str | float = "close") -> Gripper:
+        """Close or open ``arm`` (``'left'``, ``'right'``, or ``'both'``): ``'close'``, ``'open'``, or ``0.0..1.0`` (``1.0`` = ~11 cm open).
+
+        Returns ``Gripper`` (``.opening``, ``.width_m``, ``.holding``). Raises ``Blocked`` if an open command stays wedged shut.
+        """
+        if arm not in (*self.ARMS, "both"):
+            raise ValueError(f"arm must be 'left', 'right' or 'both', got {arm!r}")
+        cmd: int
+        op_val: float | None = None
+        want_open: float | None = None
+        if isinstance(opening, str):
+            low = opening.strip().lower()
+            if low in ("close", "closed"):
+                cmd = 1
+            elif low == "open":
+                cmd = -1
+                want_open = 1.0
+            else:
+                raise ValueError(f"opening must be 'open', 'close', or 0.0..1.0, got {opening!r}")
+        elif isinstance(opening, (int, float)) and not isinstance(opening, bool):
+            val = float(opening)
+            if not (math.isfinite(val) and 0.0 <= val <= 1.0):
+                raise ValueError(f"opening must be in [0.0, 1.0], got {opening!r}")
+            if val <= 0.02:
+                cmd = 1
+            else:
+                cmd = -1
+                op_val = val
+                want_open = val
+        else:
+            raise ValueError(f"opening must be 'open', 'close', or 0.0..1.0, got {opening!r}")
+
+        before_open: float | None = None
+        if arm in self.ARMS and want_open is not None:
+            try:
+                before_open = self.state().arm(arm).gripper
+            except Exception:
+                before_open = None
+        res = self.set_gripper(arm, cmd, opening=op_val)
+        if (
+            before_open is not None
+            and want_open is not None
+            and want_open >= 0.85
+            and before_open < 0.75
+            and res.opening < before_open + 0.15
+            and res.opening < 0.70
+        ):
+            raise Blocked(
+                f"{res!r} — jaws failed to open clear (possible slot/wall wedge)",
+                tool="gripper",
+            )
+        return res
+
     def home(self, arm: str = "both", *, open_gripper: bool = False) -> Home:
         """Return ``"left"``, ``"right"``, or ``"both"`` to start joints (pass ``open_gripper=True`` to open grippers and withdraw/home in one call).
 
@@ -3910,20 +4519,22 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
 
     def _move(self, arm: str, target: tuple[float, ...], p: dict[str, Any]) -> Move:
         commanded = p.get("target_xyz")
-        angles = p.get("final_angles") or {}
+        angles = p.get("final_angles") or p.get("target_angles") or {}
         steps = int(p.get("steps_used", 0))
         reached = bool(p.get("reached"))
         planned = p.get("planned_path", p.get("path"))
         reason = p.get("stop_reason")
-        if reason is None and not reached:  # older geometric hosts
+        if reason is None and not reached and not p.get("dry_run"):  # older geometric hosts
             reason = "ik_path_rejected" if p.get("ik_error") else "final_target_not_reached"
+        rem_raw = p.get("remaining_episode_steps")
+        rem_steps = int(rem_raw) if isinstance(rem_raw, (int, float)) and not isinstance(rem_raw, bool) else None
         return Move(
             arm=str(p.get("arm", arm)),
             target_xyz=_tuple3(commanded if commanded is not None else target),
             start_xyz=_tuple3(p.get("start_xyz")),
-            final_xyz=_tuple3(p.get("final_xyz")),
-            dist_to_target_m=float(p.get("dist_to_target_m", math.inf)),
-            orientation_error_deg=float(p.get("orientation_error_deg", math.nan)),
+            final_xyz=_tuple3(p.get("final_xyz") or p.get("start_xyz")),
+            dist_to_target_m=float(p.get("dist_to_target_m", 0.0 if p.get("dry_run") and p.get("accepted") else math.inf)),
+            orientation_error_deg=float(p.get("orientation_error_deg", 0.0 if p.get("dry_run") and p.get("accepted") else math.nan)),
             pitch=float(angles.get("pitch", math.nan)),
             yaw=float(angles.get("yaw", math.nan)),
             roll=float(angles.get("roll", math.nan)),
@@ -3940,6 +4551,10 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
             planned_path=str(planned) if planned else None,
             stop_reason=reason,
             tracking=p.get("tracking"),
+            dropped=bool(p.get("dropped")),
+            dry_run=bool(p.get("dry_run")),
+            lag_mm=float(p.get("lag_mm", 0.0)),
+            remaining_steps=rem_steps,
         )
 
     # -- guarded nudges and the visual delta loop (internals) -------------------
@@ -4575,12 +5190,15 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
     def _state_from_envelope(self, envelope: dict[str, Any]) -> State:
         summary = envelope.get("state") or {}
         raw = summary.get("state") or {}
+        obs = envelope.get("observation") or {}
+        obs_id = obs.get("observation_id") if isinstance(obs, Mapping) else None
         return State(
             step=int(envelope.get("step", -1)),
             task=str(envelope.get("task_language") or summary.get("instruction") or ""),
             left=_arm_state(raw, "left"),
             right=_arm_state(raw, "right"),
             truncated=bool(envelope.get("truncated")),
+            observation_id=str(obs_id) if obs_id else None,
         )
 
     def _absorb(self, envelope: dict[str, Any] | None) -> None:
@@ -4634,8 +5252,10 @@ ADAPTER = RobotAdapter(
 __all__ = [
     "ADAPTER",
     "ArmState",
+    "Blocked",
     "CameraRay",
     "DeltaGrasp",
+    "Dropped",
     "DualIKSolution",
     "FeatureAlignment",
     "Gripper",
@@ -4646,6 +5266,7 @@ __all__ = [
     "MOVE_TOL_DEG",
     "MOVE_TOL_M",
     "Move",
+    "NotExecuted",
     "Nudge",
     "ObjectPose",
     "Pick",
@@ -4667,5 +5288,6 @@ __all__ = [
     "VisualAlign",
     "Wait",
     "WorldPoint",
+    "WorldSpot",
     "gripper_angles",
 ]

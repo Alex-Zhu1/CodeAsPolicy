@@ -33,7 +33,7 @@ from .evaluation.rpent import parse_rpent_run
 from .evaluation.valen import add_arguments as add_valen_eval_arguments
 from .evaluation.valen import run as run_valen_eval
 from .execution import add_execution_arguments, execution_limits
-from .prompt import TaskCard, api_reference, render_prompt
+from .prompt import API_PROFILES, TaskCard, api_reference, render_prompt
 from .robots import ROBOTS, get_adapter
 from .runner import run_host
 from .stuck_recovery import add_stuck_recovery_arguments
@@ -350,6 +350,7 @@ def main(argv: list[str] | None = None) -> int:
     api = sub.add_parser("api", help="print the generated API reference")
     api.add_argument("--robot", choices=ROBOTS, default="libero")
     api.add_argument("--primitives", choices=PRIMITIVE_SETS, default="full")
+    api.add_argument("--api-profile", choices=API_PROFILES, default=None)
 
     prompt = sub.add_parser("prompt", help="print the full generation prompt")
     prompt.add_argument("--card", type=Path, default=None)
@@ -357,6 +358,7 @@ def main(argv: list[str] | None = None) -> int:
     prompt.add_argument("--system-only", action="store_true")
     prompt.add_argument("--transfer", action="store_true")
     prompt.add_argument("--primitives", choices=PRIMITIVE_SETS, default="full")
+    prompt.add_argument("--api-profile", choices=API_PROFILES, default=None)
 
     card = sub.add_parser("card", help="boot the simulator and dump a task card")
     _cell_args(card)
@@ -468,13 +470,22 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "api":
         robot_cls = get_adapter(args.robot).robot_cls
-        print(api_reference(robot_cls, primitives=args.primitives))
+        print(
+            api_reference(
+                robot_cls, primitives=args.primitives, api_profile=args.api_profile
+            )
+        )
         return 0
     if args.command == "prompt":
         card_obj = TaskCard.from_json(args.card) if args.card else None
         if card_obj is not None and args.transfer:
             card_obj.transfer = True
-        bundle = render_prompt(card_obj, budget_s=args.budget_s, primitives=args.primitives)
+        bundle = render_prompt(
+            card_obj,
+            budget_s=args.budget_s,
+            primitives=args.primitives,
+            api_profile=args.api_profile,
+        )
         print(bundle.system if args.system_only else bundle.text())
         return 0
     if args.command == "card":

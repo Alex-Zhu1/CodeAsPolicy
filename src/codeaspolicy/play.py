@@ -51,7 +51,7 @@ from .generate import codex_catalog_flags, provider_overrides
 from .hosts.common import RESULT_SCHEMA, RpentBackend, resolve_rpent_root, stop_all
 from .interaction_trace import InteractionTrace
 from .openai_runtime import _normalize_reasoning_effort, run_openai_agent
-from .prompt import KNOWLEDGE_VARIANTS, api_reference, knowledge_text
+from .prompt import API_PROFILES, KNOWLEDGE_VARIANTS, api_reference, effective_api_profile, knowledge_text
 from .robots import ROBOTS, RobotAdapter, get_adapter
 from .sandbox import DESCRIPTION as SANDBOX_DESCRIPTION
 from .stuck_recovery import (
@@ -210,6 +210,7 @@ def build_prompt(
     code_limits: ExecutionLimits | None = None,
     supervision_instructions: str | None = None,
     knowledge_variant: str | None = None,
+    api_profile: str | None = None,
 ) -> str:
     """The code arm's prompt: contract, API reference, knowledge, task card.
 
@@ -219,6 +220,7 @@ def build_prompt(
 
     adapter = adapter or get_adapter(getattr(card, "robot", "libero"))
     primitives = effective_primitives(adapter.robot_cls, primitives)
+    eff_profile = effective_api_profile(api_profile)
     contract = arm_contract(
         arm,
         budget_s=budget_s,
@@ -228,23 +230,31 @@ def build_prompt(
         feedback=feedback,
         guides=guides,
         budget_mode=budget_mode,
-        robot=robot_words(adapter, primitives),
+        robot=robot_words(adapter, primitives, api_profile=eff_profile),
+        api_profile=eff_profile,
     )
-    reference = api_reference(adapter.robot_cls, primitives=primitives)
+    reference = api_reference(
+        adapter.robot_cls, primitives=primitives, api_profile=eff_profile
+    )
     contract += "\n\n# Code execution limits\n\n" + (code_limits or ExecutionLimits()).prompt()
     if monitor is not None and monitor.mode != "off":
         contract += "\n\n" + monitor_prompt(monitor, instructions=supervision_instructions)
     if stuck_recovery is not None:
         contract += "\n\n" + stuck_recovery.prompt()
-    return "\n\n".join(
-        [
-            contract.rstrip(),
-            "# API reference (the `robo` object)\n\n" + reference,
-            knowledge_text(adapter.knowledge, primitives=primitives, variant=knowledge_variant).strip(),
-            card.render(compact=True),
-            PLAN_PROMPT.strip(),
-        ]
-    )
+    parts = [
+        contract.rstrip(),
+        "# API reference (the `robo` object)\n\n" + reference,
+        knowledge_text(
+            adapter.knowledge,
+            primitives=primitives,
+            variant=knowledge_variant,
+            api_profile=eff_profile,
+        ).strip(),
+        card.render(compact=True),
+    ]
+    if eff_profile != "slim":
+        parts.append(PLAN_PROMPT.strip())
+    return "\n\n".join(parts)
 
 
 def _codex_argv(
@@ -565,6 +575,7 @@ def play_episode(
     code_limits: ExecutionLimits | None = None,
     task_acceptance: dict[str, Any] | str | Path | None = None,
     knowledge_variant: str = play_defaults.KNOWLEDGE_VARIANT,
+    api_profile: str | None = None,
 ) -> dict[str, Any]:
     """Run one episode of ``arm`` on ``cell`` and write ``result.json``.
 
@@ -696,6 +707,7 @@ def play_episode(
             "cuda_device": cell.cuda_device,
             "primitive_set": primitives,
             "knowledge_variant": knowledge_variant,
+            "api_profile": effective_api_profile(api_profile),
         },
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "notes": [],
@@ -749,10 +761,12 @@ def play_episode(
             ),
             "artifact": card.provenance.get("acceptance_artifact"),
         }
+        eff_profile = effective_api_profile(api_profile)
         robo = adapter.robot_cls(backend, ledger=ledger, primitives=primitives)
+        robo._max_env_steps = card.max_env_steps
         # Generated policies declare intent; directly instantiated robots retain
         # the low-level API for existing scripts and controller development.
-        if getattr(robo, "INTENT_API", False):
+        if getattr(robo, "INTENT_API", False) and eff_profile == "intent":
             robo._intent_motion_only = True
         # The contract tells the agent its working directory is the scratch
         # workspace; make that true for code run by the `python` tool as well
@@ -777,6 +791,7 @@ def play_episode(
                 VisualSupervisor(monitor, out_dir / "supervision")
                 if monitor.mode != "off" else None
             ),
+            api_profile=eff_profile,
         )
         from .mcp_server import ArmMcpServer
 
@@ -803,6 +818,7 @@ def play_episode(
             code_limits=code_limits,
             supervision_instructions=supervision_instructions,
             knowledge_variant=knowledge_variant,
+            api_profile=eff_profile,
         )
         (out_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
         result["prompt"] = {
@@ -1254,6 +1270,15 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--api-profile",
+        choices=API_PROFILES,
+        default=setting("API_PROFILE", play_defaults.API_PROFILE),
+        help=(
+            "policy API surface: slim (~13 orthogonal methods, no ledger ceremony), "
+            "intent (default Coarse + Delta), or full"
+        ),
+    )
+    parser.add_argument(
         "--task-acceptance",
         default=setting("TASK_ACCEPTANCE", None),
         help="JSON file with public task-acceptance requirements or a task catalog",
@@ -1289,6 +1314,7 @@ def main(argv: list[str] | None = None) -> int:
         code_limits=execution_limits(args),
         task_acceptance=args.task_acceptance,
         knowledge_variant=args.knowledge_variant,
+        api_profile=args.api_profile,
     )
     print(
         json.dumps(

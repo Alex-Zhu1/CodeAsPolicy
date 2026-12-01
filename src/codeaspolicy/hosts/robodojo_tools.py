@@ -497,9 +497,12 @@ def move_pose(
     path: str = "auto",
     motion: dict | None = None,
     *,
+    opening: float | None = None,
+    contact: bool = False,
+    gentle: bool = False,
     preview: bool = False,
 ) -> dict[str, Any]:
-    """Move one arm's grasp point to ``xyz`` and an orientation: the tool behind ``move_to``.
+    """Move one arm's grasp point to ``xyz`` and an orientation: the tool behind ``move_to`` / ``goto``.
 
     ``pitch`` / ``yaw`` / ``roll`` in degrees (:mod:`.robodojo_kinematics`); an angle left None
     keeps its current value in the target. With an explicit
@@ -522,6 +525,18 @@ def move_pose(
     if len(xyz) != 3 or not all(math.isfinite(v) for v in xyz):
         return {"error": "xyz must be three finite numbers"}
     grip = _command(gripper)
+    if opening is not None:
+        if isinstance(opening, bool):
+            return {"error": "opening must be a number between 0 and 1"}
+        try:
+            op_val = float(opening)
+        except (TypeError, ValueError):
+            return {"error": "opening must be a number between 0 and 1"}
+        if not (math.isfinite(op_val) and 0.0 <= op_val <= 1.0):
+            return {"error": "opening must be between 0 and 1"}
+        grip = op_val
+    if gentle and motion is None:
+        motion = {"velocity": 0.55, "acceleration": 3.0, "jerk": 40.0}
     state = _obs(primitives)["state"]
     q = _joints(state, arm)
     start = _tcp(arm, q)
@@ -655,6 +670,17 @@ def move_pose(
     status_getter = getattr(primitives.env, "get_status", None)
     status = status_getter() if callable(status_getter) else {}
     tracking_failed = False
+    dropped = False
+    initial_open = _opening(state, arm)
+    last_cmd = (getattr(primitives, "_grip_commands", None) or {}).get(arm)
+    squeezing = (grip is not None and grip <= 0.05) or (
+        grip is None and last_cmd is not None and last_cmd <= 0.05
+    )
+    carrying_solid = bool(
+        not contact and squeezing and HOLD_COLLAPSE_FROM_OPENING <= initial_open < 0.85
+    )
+    descent = float(xyz[2]) < float(start[2]) - 0.01
+    drop_streak = 0
     tracker = ProgressTracker()
     commands = timed if timed is not None else [dict(joints={arm: way}) for way in ways]
     for index, command in enumerate(commands):
@@ -673,19 +699,37 @@ def move_pose(
             state, status = _act(primitives, state, command["joints"], {arm: grip}, block)
             steps += 1
             actual_q = {arm: _joints(state, arm)}
+            if carrying_solid:
+                cur_z = float(kin.tcp(kin.fk(arm, actual_q[arm]))[2])
+                near_descent_bottom = descent and (cur_z - float(xyz[2])) <= 0.02
+                if not near_descent_bottom and _opening(state, arm) <= HOLD_MIN_OPENING:
+                    drop_streak += 1
+                    if drop_streak >= 2:
+                        dropped = True
+                        break
+                else:
+                    drop_streak = 0
             decision = tracker.assess(
                 before, {arm: _pose_of(arm, actual_q[arm])},
                 {arm: goal if endpoint else _pose_of(arm, command["joints"][arm])}, limits,
-                can_correct=timed is None or endpoint,
+                can_correct=(timed is None or endpoint) and not contact,
                 spare_steps=(status.get("step_limit", 10000) - status.get("step", 0)
                              - (len(commands) - index - 1)),
                 joints_before=before_q, joints_actual=actual_q,
                 joints_expected=command["joints"],
             )
+            if contact and decision == "stop":
+                decision = "advance"
             tracking_failed = decision == "stop"
             if decision != "correct":
                 break
             corrective = True
+        if dropped:
+            result["note"] = (
+                f"held object slipped from {arm} gripper during transport "
+                f"(opening {initial_open:.3f} -> {_opening(state, arm):.3f})"
+            )
+            break
         if tracking_failed:
             mode = "timed trajectory" if timed is not None else "native waypoint path"
             result["note"] = f"{mode} interrupted by measured tracking error"
@@ -700,27 +744,38 @@ def move_pose(
     now = _pose_summary(arm, q_now)
     dist = float(np.linalg.norm(np.asarray(kin.tcp(kin.fk(arm, q_now))) - np.asarray(xyz)))
     turn = kin.rotation_error(kin.fk(arm, q_now)[:3, :3], goal[:3, :3])
-    reached = bool(not tracking_failed and dist <= ARRIVE_M and turn <= ARRIVE_DEG)
+    reached = bool(not dropped and not tracking_failed and dist <= ARRIVE_M and turn <= ARRIVE_DEG)
+    rem_steps = (
+        max(0, int(status["step_limit"]) - int(status["step"]))
+        if isinstance(status, dict)
+        and status.get("step_limit") is not None
+        and status.get("step") is not None
+        else None
+    )
     result.update(
         final_xyz=now["xyz"],
         final_angles={k: now[k] for k in ("pitch", "yaw", "roll")},
         dist_to_target_m=round(dist, 4),
         orientation_error_deg=round(turn, 1),
         reached=reached,
+        dropped=dropped,
         status="completed" if reached else "partial",
         path=taken,
         recoverable=False,
-        stop_reason=(None if reached else _episode_stop_reason(status) if _spent(status) else
+        stop_reason=(None if reached else "dropped" if dropped else
+                     _episode_stop_reason(status) if _spent(status) else
                      "tracking_error" if tracking_failed else
                      "final_target_not_reached"),
         steps_used=steps,
+        remaining_episode_steps=rem_steps,
         ik_error=None,
     )
     # behind the planned pose by more than a few mm: a joint lag of 0.03 rad is already ~1 cm
     # at the grasp point (a press stalled 1.5 cm short read as no lag at all)
     planned = kin.tcp(kin.fk(arm, final_q))
     lag_m = float(np.linalg.norm(np.asarray(kin.tcp(kin.fk(arm, q_now))) - planned))
-    if lag_m > 0.005 and not _spent(status):
+    result["lag_mm"] = round(lag_m * 1000.0, 1)
+    if lag_m > 0.005 and not _spent(status) and not dropped:
         result["blocked"] = (
             "measured TCP is over 5 mm from the planned endpoint after execution; "
             "tracking lag, contact not established"

@@ -106,11 +106,12 @@ def _resize_png(data: bytes, max_side: int) -> tuple[bytes, float]:
 
 
 def image_part(data: bytes) -> dict[str, Any]:
-    """An OpenAI ``image_url`` content part holding a PNG as a data URI."""
+    """An OpenAI ``image_url`` content part holding a PNG or JPEG as a data URI."""
 
+    mime = "image/jpeg" if data.startswith(b"\xff\xd8\xff") else "image/png"
     return {
         "type": "image_url",
-        "image_url": {"url": "data:image/png;base64," + base64.b64encode(data).decode("ascii")},
+        "image_url": {"url": f"data:{mime};base64," + base64.b64encode(data).decode("ascii")},
     }
 
 

@@ -92,13 +92,41 @@ def _render_property(owner: str, name: str, prop: property) -> str:
     return head + ("\n" + textwrap.indent(doc, "    ") if doc else "")
 
 
-def _render_result_type(cls: type) -> str:
+_SLIM_AUDIT_FIELDS = frozenset({
+    "provenance",
+    "trajectory",
+    "tracking",
+    "planned_path",
+    "clearance_retreat_m",
+    "still_streak",
+    "peak_pixel_diff",
+    "motion_detected",
+    "eef_pos",
+    "eef_quat",
+    "start_xyz",
+    "truncated",
+    "step_limit",
+    "arms",
+    "source_center_xyz",
+    "alternatives",
+    "wall_hug",
+    "clearance",
+})
+
+
+def _render_result_type(cls: type, *, slim: bool = False) -> str:
     parts = []
     for item in fields(cls):
+        if slim and item.name in _SLIM_AUDIT_FIELDS:
+            continue
         parts.append(f"{item.name}: {_annotation(item.type)}")
     head = f"class {cls.__name__}({', '.join(parts)})"
     if len(head) > _LINE:
         head = f"class {cls.__name__}(\n    " + ",\n    ".join(parts) + ",\n)"
+    if slim:
+        doc_first = (inspect.getdoc(cls) or "").splitlines()
+        short_doc = f"    {doc_first[0]}" if doc_first else ""
+        return f"{head}\n{short_doc}" if short_doc else head
     extra = []
     for name, member in vars(cls).items():
         if isinstance(member, property) and not name.startswith("_"):
@@ -139,7 +167,10 @@ def _return_type_name(member: Any) -> str | None:
     annotation = inspect.signature(fn).return_annotation
     if annotation is inspect.Signature.empty:
         return None
-    return annotation if isinstance(annotation, str) else getattr(annotation, "__name__", None)
+    if isinstance(annotation, str):
+        base = annotation.split("|")[0].strip()
+        return base or None
+    return getattr(annotation, "__name__", None)
 
 
 def vla_hidden(robot_cls: type, primitives: str = "full") -> tuple[frozenset[str], frozenset[str]]:
@@ -171,6 +202,29 @@ def _apply_edits(text: str, edits: tuple[tuple[str, str], ...], what: str) -> st
     return text
 
 
+API_PROFILES: tuple[str, ...] = ("slim", "intent", "full")
+
+
+def effective_api_profile(
+    api_profile: str | None = None, *, intent_only: bool | None = None
+) -> str:
+    """Resolve ``api_profile`` (``'slim'``, ``'intent'``, or ``'full'``) with env fallback."""
+    if api_profile is not None:
+        if api_profile not in API_PROFILES:
+            raise ValueError(f"api_profile must be one of {API_PROFILES}, got {api_profile!r}")
+        return api_profile
+    if intent_only is False:
+        return "full"
+    if intent_only is True:
+        return "intent"
+    env_val = (os.environ.get("CODEASPOLICY_API_PROFILE") or "").strip()
+    if env_val:
+        if env_val not in API_PROFILES:
+            raise ValueError(f"api_profile must be one of {API_PROFILES}, got {env_val!r}")
+        return env_val
+    return "intent"
+
+
 def api_reference(
     robot_cls: type = LiberoRobot,
     *,
@@ -178,23 +232,29 @@ def api_reference(
     primitives: str = "full",
     intent_only: bool | None = None,
     delta_vla: bool | None = None,
+    api_profile: str | None = None,
 ) -> str:
     """Render the policy-facing API of ``robot_cls`` from its live definition.
 
     ``primitives="no-vla"`` leaves out the robot's ``VLA_PRIMITIVES``, the
     result types only they return, and (through ``VLA_REFERENCE_EDITS``) the
     sentences of the other docstrings that describe the VLA.
-    Intent-capable robots default to the orthogonal Coarse + Delta interface,
-    omitting legacy controller tuning, redundant multi-turn grasp ceremony, and
-    unconfigured visual-delta VLM primitives. ``intent_only=False`` explicitly
-    renders the full library reference for existing scripts and controller work.
+    ``api_profile="slim"`` exposes the ~13-member orthogonal Slim API;
+    ``"intent"`` exposes the Coarse + Delta interface; ``"full"`` (or
+    ``intent_only=False``) renders the full library reference.
     """
 
     primitives = effective_primitives(robot_cls, primitives)
     vla_members, vla_types = vla_hidden(robot_cls, primitives)
     sections: list[str] = []
-    intent_only = intent_only is not False and getattr(robot_cls, "INTENT_API", False)
-    if intent_only:
+    profile = effective_api_profile(api_profile, intent_only=intent_only)
+    slim_methods = getattr(robot_cls, "SLIM_VISIBLE_METHODS", None)
+    slim_only = profile == "slim" and bool(slim_methods)
+    intent_mode = profile == "intent" and getattr(robot_cls, "INTENT_API", False)
+    all_members = _public_members(robot_cls)
+    if slim_only:
+        all_hidden = (set(all_members) - set(slim_methods)) | set(vla_members)
+    elif intent_mode:
         legacy_members = (
             set(getattr(robot_cls, "LEGACY_MOTION_METHODS", ()))
             | {"try_grasp"}
@@ -203,14 +263,14 @@ def api_reference(
         show_delta_vla = delta_vla if delta_vla is not None else delta_vla_configured()
         if not show_delta_vla:
             legacy_members |= set(getattr(robot_cls, "DELTA_VLA_PRIMITIVES", ()))
+        all_hidden = set(vla_members) | legacy_members
     else:
         legacy_members = (
             set(getattr(robot_cls, "DELTA_VLA_PRIMITIVES", ()))
             if delta_vla is False
             else set()
         )
-    all_members = _public_members(robot_cls)
-    all_hidden = set(vla_members) | legacy_members
+        all_hidden = set(vla_members) | legacy_members
     returned_by_hidden = {
         _return_type_name(all_members[n]) for n in all_hidden if n in all_members
     }
@@ -218,10 +278,19 @@ def api_reference(
         _return_type_name(m) for n, m in all_members.items() if n not in all_hidden
     }
     hidden_types = set(vla_types) | {t for t in returned_by_hidden - returned_by_visible if t}
-    if intent_only:
+    if slim_only:
+        if "State" not in hidden_types:
+            hidden_types.discard("ArmState")
+        if "CavityMatch" not in hidden_types:
+            hidden_types.discard("CavityFit")
+    elif intent_mode:
         hidden_types.add("Move")
     doc_overrides: dict[str, str] = (
-        dict(getattr(robot_cls, "INTENT_DOC_OVERRIDES", {})) if intent_only else {}
+        dict(getattr(robot_cls, "SLIM_DOC_OVERRIDES", {}))
+        if slim_only
+        else dict(getattr(robot_cls, "INTENT_DOC_OVERRIDES", {}))
+        if intent_mode
+        else {}
     )
     class_doc = inspect.getdoc(robot_cls) or ""
     sections.append(f"class {robot_cls.__name__}\n{textwrap.indent(class_doc, '    ')}")
@@ -240,11 +309,15 @@ def api_reference(
             if str(annotation).replace("typing.", "").startswith("ClassVar")
         }
         defined.update(vars(cls))
-    constants = [
-        f"{var}.{name} = {value!r}"
-        for name, value in defined.items()
-        if name.isupper() and not name.startswith("_") and name not in hidden
-    ]
+    constants = (
+        []
+        if slim_only
+        else [
+            f"{var}.{name} = {value!r}"
+            for name, value in defined.items()
+            if name.isupper() and not name.startswith("_") and name not in hidden
+        ]
+    )
     if constants:
         sections.append("Constants:\n" + "\n".join(f"    {c}" for c in constants))
     members: list[str] = []
@@ -260,23 +333,23 @@ def api_reference(
     sections.append("Methods and attributes of `robo`:\n\n" + "\n\n".join(members))
     result_types = tuple(getattr(robot_cls, "RESULT_TYPES", ()) or RESULT_TYPES)
     results = [
-        _render_result_type(cls)
+        _render_result_type(cls, slim=slim_only)
         for cls in result_types
         if is_dataclass(cls) and cls.__name__ not in hidden_types
     ]
     sections.append(
         "Result types (frozen dataclasses; access fields as attributes):\n\n" + "\n\n".join(results)
     )
-    if getattr(robot_cls, "COORDINATION_API", False):
+    if getattr(robot_cls, "COORDINATION_API", False) and not slim_only:
         from .coordination import RESULT_TYPES as MOTION_TYPES
         from .coordination import Pose
 
         visible_coord_types = (
-            {"Pose"} if (intent_only and "observe" in all_hidden) else {"Pose", "Observation"}
+            {"Pose"} if (intent_mode and "observe" in all_hidden) else {"Pose", "Observation"}
         )
         sections.append("Coordination types:\n\n" + "\n\n".join(
             _render_result_type(cls) for cls in MOTION_TYPES
-            if not intent_only or cls.__name__ in visible_coord_types
+            if not intent_mode or cls.__name__ in visible_coord_types
         ))
         sections.append(
             "\n\n".join(
@@ -300,17 +373,36 @@ def api_reference(
     reasons = "truncated | timeout | cancelled"
     if "done" not in absent:
         reasons = "terminated | " + reasons
+    slim_exc_lines = ""
+    if slim_only:
+        slim_exc_lines = (
+            "    NotExecuted(ToolError): target pose/path unreachable (0 steps; message suggests reachable alternatives).\n"
+            "    Blocked(ToolError): non-contact `goto` stalled/stopped short, or `gripper` wedged on open.\n"
+            "    Dropped(ToolError): held object slipped during `goto` transport (trajectory stopped immediately).\n"
+        )
     sections.append(
         "Exceptions:\n"
-        "    ToolError(RuntimeError): a call was rejected or a service failed; "
+        + slim_exc_lines
+        + "    ToolError(RuntimeError): a call was rejected or a service failed; "
         "catch it if you have a fallback.\n"
-        "    ValueError: an argument was invalid (e.g. a planar move over "
-        "0.30 m) - nothing was executed.\n"
+        "    ValueError: an argument was invalid - nothing was executed.\n"
         "    EpisodeFinished(BaseException): the episode is over "
         f"(reason: {reasons}); return."
     )
     text = "\n\n".join(sections)
     class_section = sections[0]
+    if slim_only:
+        text = text.replace(
+            class_section,
+            f"class {robot_cls.__name__}\n"
+            "    Two-arm ARX-X5 table station (m, deg). World: `left` at `-x`, `right` at `+x`, "
+            "`+y` away, `+z` up; table `z = 0.765`. Three 640x480 colour cameras (`cam_head`, "
+            "`cam_left_wrist`, `cam_right_wrist`); pixels are `(row, col)`. Drive finger-pad "
+            "centre `tcp_pos` via `goto`, actuate jaws via `gripper`, inspect immediately via "
+            "`look`, and map pixels to 3D via `to_world`.",
+            1,
+        )
+        return text
     if primitives in ("no-vla", "no-sam"):
         edits = tuple(getattr(robot_cls, "VLA_REFERENCE_EDITS", ()))
         text = _apply_edits(text, edits, f"{robot_cls.__name__} docstrings")
@@ -321,7 +413,7 @@ def api_reference(
         text = _apply_edits(text, sam_edits, f"{robot_cls.__name__} no-sam docstrings")
         for old, new in sam_edits:
             class_section = class_section.replace(old, new)
-    if intent_only:
+    if intent_mode:
         text = text.replace(class_section, f"class {robot_cls.__name__}\n"
                             "    Two-arm robot. Declare coarse motion through execute_motion "
                             "and close-range contact through delta_grasp / align_feature / nudge; "
@@ -352,7 +444,8 @@ KNOWLEDGE_VARIANTS: tuple[str, ...] = ("fat", "compact")
 
 def knowledge_text(name: str = "libero", primitives: str = "full", *,
                    intent_only: bool | None = None,
-                   variant: str | None = None) -> str:
+                   variant: str | None = None,
+                   api_profile: str | None = None) -> str:
     """Return the packaged operating-knowledge markdown for a backend.
 
     ``primitives="no-vla"`` reads ``knowledge/<name>-novla.md``: the same
@@ -372,6 +465,7 @@ def knowledge_text(name: str = "libero", primitives: str = "full", *,
         raise ValueError(
             f"knowledge variant must be one of {KNOWLEDGE_VARIANTS}, got {eff_variant!r}"
         )
+    profile = effective_api_profile(api_profile, intent_only=intent_only)
     is_xpl = name == "robodojo_xpl"
     if is_xpl:
         name = "robodojo"
@@ -384,7 +478,7 @@ def knowledge_text(name: str = "libero", primitives: str = "full", *,
             "ends the episode immediately (`EpisodeFinished` on every native step check, "
             "including arm reset when required). If code is still running after arrangement + "
             '`robo.home("both", open_gripper=True)`, something is unmet: inspect fresh views '
-            + ("(`crop_grid`, wrist/head) " if stem.endswith("-nosam") else "")
+            + ("(`crop_grid`, wrist/head) " if stem.endswith("-nosam") and profile != "slim" else "")
             + "and fix it while budget remains rather than stopping early."
         )
         for old_line in (
@@ -393,7 +487,22 @@ def knowledge_text(name: str = "libero", primitives: str = "full", *,
             "- Nothing reports task success while `run` executes: judge progress from fresh images (`crop_grid`, wrist/head views) and robot state.",
         ):
             text = text.replace(old_line, xpl_progress)
-    if intent_only is not False and name in {"robodojo", "robodojo_xpl_rgb"}:
+    if profile == "slim" and name in {"robodojo", "robodojo_xpl_rgb"}:
+        sections = {part.split("\n", 1)[0]: "## " + part for part in text.split("\n## ")[1:]}
+        slim_body = package.joinpath("knowledge/robodojo-slim.md").read_text(encoding="utf-8")
+        tail_sections = []
+        for key in ("Judging progress", "Safety and recovery"):
+            if key in sections:
+                sec = sections[key].rstrip()
+                if primitives == "no-sam":
+                    sec = (
+                        sec.replace("(`locate` / views)", "(fresh views)")
+                        .replace("via `observe_hold` / `triangulate` ", "")
+                        .replace("(`crop_grid`, wrist/head)", "(wrist/head `look` crops)")
+                    )
+                tail_sections.append(sec)
+        return "\n\n".join([slim_body.rstrip()] + tail_sections) + "\n"
+    if profile == "intent" and name in {"robodojo", "robodojo_xpl_rgb"}:
         # Share sensing/acceptance facts with the adapter-specific knowledge;
         # legacy controller tuning instructions do not enter the policy prompt.
         sections = {part.split("\n", 1)[0]: "## " + part for part in text.split("\n## ")[1:]}
@@ -776,6 +885,7 @@ def render_prompt(
     primitives: str = "full",
     delta_vla: bool | None = None,
     knowledge_variant: str | None = None,
+    api_profile: str | None = None,
 ) -> PromptBundle:
     """Assemble the generation prompt for one cell (or a cell-less preview).
 
@@ -812,12 +922,20 @@ def render_prompt(
         scoring_tail=scoring_tail,
     )
     reference = api_reference(
-        robot_cls or adapter.robot_cls, primitives=primitives, delta_vla=delta_vla
+        robot_cls or adapter.robot_cls,
+        primitives=primitives,
+        delta_vla=delta_vla,
+        api_profile=api_profile,
     )
     know = (
         knowledge
         if knowledge is not None
-        else knowledge_text(adapter.knowledge, primitives=primitives, variant=knowledge_variant)
+        else knowledge_text(
+            adapter.knowledge,
+            primitives=primitives,
+            variant=knowledge_variant,
+            api_profile=api_profile,
+        )
     )
     system = "\n\n".join(
         [
@@ -836,11 +954,13 @@ def render_prompt(
 
 
 __all__ = [
+    "API_PROFILES",
     "CONTRACT",
     "KNOWLEDGE_VARIANTS",
     "PromptBundle",
     "TaskCard",
     "api_reference",
+    "effective_api_profile",
     "knowledge_stem",
     "knowledge_text",
     "render_prompt",

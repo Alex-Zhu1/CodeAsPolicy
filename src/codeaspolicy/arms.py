@@ -63,6 +63,7 @@ from .stuck_recovery import StuckRecoveryConfig
 from .supervision import SupervisionPause, VisualSupervisor
 
 ARMS = ("cells", "program")
+API_PROFILES = ("slim", "intent", "full")
 #: When camera images are attached to a tool result: after every turn that
 #: moved the robot (CUA-style parity), only when the code called
 #: ``robo.show()`` (the author decides when to look), or never.
@@ -75,6 +76,56 @@ FEEDBACK_MODES = ("pure", "rich")
 # Leave room for the transport wrapper below the observed ~12k delivery cut.
 # This bounds the model view only; ArmResult.result and the host audit stay full.
 MAX_TEXT_CHARS = 9_000
+#: Codex CLI converts MCP CallToolResult payloads >= 1 MiB into a single stringified
+#: JSON TextContent block, blinding the model and exploding text tokens. Keep total
+#: serialized MCP content safely below 768 KiB while disk artifacts remain lossless PNG.
+MAX_MCP_RESULT_BYTES = 786_432
+MODEL_JPEG_QUALITY = 88
+
+
+def _encode_model_image(
+    data: bytes,
+    *,
+    quality: int = MODEL_JPEG_QUALITY,
+    max_side: int | None = None,
+) -> tuple[str, bytes]:
+    """Transcode model-facing tool images to compact JPEG while preserving synthetic test bytes."""
+    if not data:
+        return "image/png", data
+    if data.startswith(b"\xff\xd8\xff") and max_side is None and quality >= MODEL_JPEG_QUALITY:
+        return "image/jpeg", data
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as img:
+            img.load()
+            if max_side is not None and max(img.size) > max_side:
+                scale = max_side / max(img.size)
+                img = img.resize(
+                    (max(1, round(img.width * scale)), max(1, round(img.height * scale))),
+                    Image.Resampling.BILINEAR,
+                )
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                rgba = img.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (0, 0, 0))
+                bg.paste(rgba, mask=rgba.split()[3])
+                rgb = bg
+            elif img.mode != "RGB":
+                rgb = img.convert("RGB")
+            else:
+                rgb = img
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=int(quality), optimize=True)
+            return "image/jpeg", buf.getvalue()
+    except Exception:  # noqa: BLE001 - non-image synthetic bytes in unit tests stay untouched
+        mime = "image/jpeg" if data.startswith(b"\xff\xd8\xff") else "image/png"
+        return mime, data
+
+
+def _estimate_mcp_bytes(text: str, encoded_images: list[tuple[str, bytes]]) -> int:
+    text_bytes = len(text.encode("utf-8"))
+    image_bytes = sum(((len(raw) + 2) // 3) * 4 + 96 for _, raw in encoded_images)
+    return text_bytes + image_bytes + 256
 
 
 @dataclass
@@ -92,14 +143,25 @@ class ArmResult:
     def content_blocks(self) -> list[dict[str, Any]]:
         text = _feedback_text(self.result)
         blocks: list[dict[str, Any]] = [{"type": "text", "text": text}]
-        for data in self.images:
+        if not self.images:
+            return blocks
+        encoded = [_encode_model_image(data, quality=MODEL_JPEG_QUALITY) for data in self.images]
+        if _estimate_mcp_bytes(text, encoded) > MAX_MCP_RESULT_BYTES:
+            encoded = [
+                _encode_model_image(data, quality=72, max_side=960) for data in self.images
+            ]
+        if _estimate_mcp_bytes(text, encoded) > MAX_MCP_RESULT_BYTES:
+            encoded = [
+                _encode_model_image(data, quality=55, max_side=640) for data in self.images
+            ]
+        for media_type, raw in encoded:
             blocks.append(
                 {
                     "type": "image",
                     "source": {
                         "type": "base64",
-                        "media_type": "image/png",
-                        "data": base64.b64encode(data).decode("ascii"),
+                        "media_type": media_type,
+                        "data": base64.b64encode(raw).decode("ascii"),
                     },
                 }
             )
@@ -423,9 +485,13 @@ class ArmToolkit:
         task_card_path: Path | None = None,
         execution_state_path: Path | None = None,
         resume: bool = False,
+        api_profile: str = "intent",
     ) -> None:
         if arm not in ARMS:
             raise ValueError(f"arm must be one of {ARMS}, got {arm!r}")
+        if api_profile not in API_PROFILES:
+            raise ValueError(f"api_profile must be one of {API_PROFILES}, got {api_profile!r}")
+        self.api_profile = api_profile
         if supervisor is not None and arm != "cells":
             raise ValueError("Visual supervision currently supports only the cells arm")
         if stuck_recovery is not None and arm != "cells":
@@ -468,10 +534,14 @@ class ArmToolkit:
         self.turns: list[dict[str, Any]] = []
         self._lock = threading.RLock()
         self._displayed: list[Any] = []
+        robo._display_callback = self._display
         #: Audit flags of every cell / program that raised any (host-side only).
         self.sandbox_flags: list[dict[str, Any]] = []
         self._last_flags: list[str] = []
         self._builtins = make_builtins(self.workspace)
+        slim_exceptions = {
+            exc.__name__: exc for exc in getattr(type(robo), "SLIM_EXCEPTIONS", ())
+        }
         self._globals: dict[str, Any] = {
             "__name__": "__policy__",
             "__builtins__": self._builtins,
@@ -486,6 +556,7 @@ class ArmToolkit:
             "action_history": self._action_history,
             "once": self._once,
             "resume_state": self.resume_state,
+            **slim_exceptions,
         }
         if supervisor is not None:
             self._globals["watch"] = supervisor.watch
@@ -798,17 +869,18 @@ class ArmToolkit:
                 },
             }
         main["description"] += " " + self.execution_limits.prompt()
-        for spec in (main, finish):
-            spec["input_schema"]["properties"].update({
-                "request_id": {"type": "string", "description":
-                    "Unique ID for this intended request; reuse it only to retrieve the same "
-                    "request after a lost reply. Changed code needs a new ID."},
-                "resume_token": {"type": "string", "description":
-                    "After a failure/pause, copy the resume_token from execution feedback "
-                    "into subsequent requests after reviewing what already happened. "
-                    "Use the latest token if another failure changes it."},
-            })
-            spec["input_schema"].setdefault("required", []).append("request_id")
+        if self.api_profile != "slim":
+            for spec in (main, finish):
+                spec["input_schema"]["properties"].update({
+                    "request_id": {"type": "string", "description":
+                        "Unique ID for this intended request; reuse it only to retrieve the same "
+                        "request after a lost reply. Changed code needs a new ID."},
+                    "resume_token": {"type": "string", "description":
+                        "After a failure/pause, copy the resume_token from execution feedback "
+                        "into subsequent requests after reviewing what already happened. "
+                        "Use the latest token if another failure changes it."},
+                })
+                spec["input_schema"].setdefault("required", []).append("request_id")
         return [main, finish]
 
     def _trace_event(self, event: str, **fields: Any) -> None:
@@ -829,7 +901,7 @@ class ArmToolkit:
             not isinstance(supplied_id, str) or not 1 <= len(supplied_id) <= 200
         ):
             return ArmResult({"error": "request_id must contain 1..200 characters"})
-        if context.get("transport") == "mcp" and supplied_id is None:
+        if self.api_profile != "slim" and context.get("transport") == "mcp" and supplied_id is None:
             return self._request_report("Supply a stable request_id; no code was executed")
         provider_id = context.get("provider_call_id") or context.get("invocation_id")
         key = ("request:" + supplied_id if supplied_id is not None else
@@ -865,7 +937,9 @@ class ArmToolkit:
             same_decision = context.get("decision_id") in self._invalid_decisions
             needs_token = bool(self._review and (self._resumed
                                or context.get("transport") in ("mcp", "openai")))
-            if stale or same_decision or (needs_token and token != self._review["token"]):
+            if self.api_profile != "slim" and (
+                stale or same_decision or (needs_token and token != self._review["token"])
+            ):
                 return self._request_report(
                     "Not executed: review the latest feedback, then submit remaining work "
                     "with its resume_token and a new request_id", key)
@@ -885,7 +959,13 @@ class ArmToolkit:
                     or (result.result.get("supervision") or {}).get("paused")
                     or result.result.get("status") == "stuck_confirmed"):
                 self._require_review(context, key)
-            result.result["execution"] = self._execution_feedback(key)
+            if not (
+                self.api_profile == "slim"
+                and self.feedback == "pure"
+                and not result.is_error
+                and not result.result.get("execution_paused")
+            ):
+                result.result["execution"] = self._execution_feedback(key)
             if self._operation_feedback is not None:
                 result.result["operation"] = self._operation_feedback
             self._save_execution_state()
@@ -1265,6 +1345,20 @@ class ArmToolkit:
         motions = [r for r in records if r.stateful]
         step = self.robo._backend.env_steps()
         images = output.result.pop("_image_evidence", [])
+        if (
+            self.api_profile == "slim"
+            and self.feedback == "pure"
+            and not output.is_error
+            and not output.result.get("execution_paused")
+        ):
+            if motions:
+                output.result["steps_used"] = sum(r.env_steps or 0 for r in motions)
+            max_steps = getattr(self.robo, "_max_env_steps", None)
+            if isinstance(max_steps, int) and isinstance(step, int):
+                output.result["steps_left"] = max(0, max_steps - step)
+            elif isinstance(step, int):
+                output.result["env_step"] = step
+            return
         # Non-code results without capture metadata never claim image freshness.
         if not images:
             images = [dict(name=name, source="unknown", step_id=None, state_version=None)
@@ -2010,6 +2104,20 @@ automatically unless `images="none"`. Reconcile `unknown` action receipts via
 repeated failure with no progress, change approach or call `finish` (mandatory when
 `retry_allowed` is false). Verify the final scene before claiming success.
 """
+RECOVERY_NOTE_SLIM = """\
+# Execution, verification and recovery
+
+Variables, functions, and imports defined in earlier `python` calls persist across
+the episode. Nothing rolls back when an exception (`NotExecuted`, `Blocked`,
+`Dropped`, `ToolError`) stops a cell: earlier statements already took effect, and
+post-motion camera views are attached automatically on motion exceptions.
+
+Call `robo.look(...)` directly where you want to inspect — it captures the scene at
+that exact line of code. Submit one `python` tool call at a time, verify outcomes
+from fresh views and return values (`Move.reached`, `Gripper.holding`, `steps_left`),
+and change a physical parameter (grasp point, yaw, clearance, `gentle=True`, or
+`contact=True`) whenever an attempt slips or stalls.
+"""
 #: The same notes for a robot whose benchmark judges the final scene: a limit
 #: ends the episode, and what the scene shows then is what counts.
 ENDING_NOTES_FINAL = {
@@ -2064,6 +2172,7 @@ def arm_contract(
     budget_mode: str = "wall",
     robot: dict[str, str] | None = None,
     include_strategies: bool = False,
+    api_profile: str = "intent",
 ) -> str:
     """Render the arm's contract; ``guides=True`` appends :data:`GUIDES_NOTE`.
 
@@ -2088,19 +2197,22 @@ def arm_contract(
         budget_mode=budget_mode,
         robot=robot,
     )
-    text = text.rstrip() + "\n\n" + RECOVERY_NOTE
-    if include_strategies:
-        text += "\n" + strategies.PROMPT
-    text += (
-        "\nObservation `state_version` counts motion attempts (including failures); "
-        "`display()` images carry no capture provenance.\n"
-    )
+    if api_profile == "slim":
+        text = text.rstrip() + "\n\n" + RECOVERY_NOTE_SLIM
+    else:
+        text = text.rstrip() + "\n\n" + RECOVERY_NOTE
+        if include_strategies:
+            text += "\n" + strategies.PROMPT
+        text += (
+            "\nObservation `state_version` counts motion attempts (including failures); "
+            "`display()` images carry no capture provenance.\n"
+        )
     if guides:
         text = text.rstrip() + "\n\n" + GUIDES_NOTE + "\n"
     return text
 
 
-def robot_words(adapter: Any, primitives: str = "full") -> dict[str, str]:
+def robot_words(adapter: Any, primitives: str = "full", *, api_profile: str = "intent") -> dict[str, str]:
     """Contract wording for a :class:`codeaspolicy.robots.RobotAdapter`.
 
     ``primitives="no-vla"`` names the adapter's ``services_novla`` (the
@@ -2116,18 +2228,23 @@ def robot_words(adapter: Any, primitives: str = "full") -> dict[str, str]:
         phrase = getattr(adapter, key, "") or ""
     head, _, tail = phrase.partition(" ")
     sam_hidden = primitives == "no-sam" and bool(getattr(adapter.robot_cls, "SAM_PRIMITIVES", ()))
-    checks = (
-        "ray_at_z, triangulate, gripper opening, reached"
-        if sam_hidden
-        else "segment, back_project, gripper opening, Move.reached"
-    )
+    if api_profile == "slim" and getattr(adapter.robot_cls, "SLIM_VISIBLE_METHODS", None):
+        show_ex = "`robo.look('cam_head')`, `robo.look('cam_right_wrist')` or `robo.look('all', tile=True)`"
+        checks = "to_world, gripper opening, Move.reached"
+    else:
+        show_ex = adapter.show_examples
+        checks = (
+            "ray_at_z, triangulate, gripper opening, reached"
+            if sam_hidden
+            else "segment, back_project, gripper opening, Move.reached"
+        )
     return {
         "robot_blurb": adapter.blurb,
         "cls": adapter.robot_cls.__name__,
         "svc": f", {phrase}" if phrase else "",
         # the cells contract breaks the line after the first word of the phrase
         "svc_nl": f", {head}\n{tail}" if tail else (f", {phrase}" if phrase else ""),
-        "show_examples": adapter.show_examples,
+        "show_examples": show_ex,
         "in_code_checks": checks,
         "scoring": getattr(
             adapter,

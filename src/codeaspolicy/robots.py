@@ -62,6 +62,10 @@ class RobotAdapter:
     #: ``None`` falls back to ``""`` if ``robot_cls.SAM_PRIMITIVES`` is nonempty,
     #: else ``services_novla``).
     services_nosam: str | None = None
+    #: True when the host's evaluation client ends the episode immediately upon
+    #: 100% task completion even though individual tool results carry no ``done`` flag
+    #: (RoboDojo under XPolicyLab).
+    auto_terminate_on_success: bool = False
 
     def services_for(self, primitives: str = "full") -> str:
         """Return the external-service description phrase for ``primitives``."""
@@ -89,6 +93,15 @@ class RobotAdapter:
         then says that the final scene is judged and nothing reports success.
         """
         return "done" not in getattr(self.robot_cls, "ABSENT_MEMBERS", ())
+
+    @property
+    def scoring_mode(self) -> str:
+        """Contract scoring mode: ``'live'``, ``'auto_final'``, or ``'final'``."""
+        if self.live_success:
+            return "live"
+        if self.auto_terminate_on_success:
+            return "auto_final"
+        return "final"
 
     def host_module(self) -> Any:
         return importlib.import_module(self.host)

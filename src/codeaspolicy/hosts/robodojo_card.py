@@ -43,8 +43,15 @@ def _reference(metadata):
 
 def build_card(*, cell, raw, instruction, images, status, primitives, robot,
                observation=None, image_sources=None, observation_artifact=None,
-               acceptance=None):
+               acceptance=None, detailed_instruction=None):
     """Keep benchmark instructions verbatim; never infer a task or missing state."""
+    if detailed_instruction is None and isinstance(raw.get("extra_info"), dict):
+        detailed_instruction = raw["extra_info"].get("detailed_instruction")
+    detailed = (
+        detailed_instruction
+        if isinstance(detailed_instruction, str) and detailed_instruction.strip()
+        else None
+    )
     explicit_acceptance = (
         acceptance
         if acceptance is not None
@@ -166,27 +173,42 @@ def build_card(*, cell, raw, instruction, images, status, primitives, robot,
             native_steps=native_step, source="CodeAsPolicy executor status query"
         ),
     )
+    if detailed is not None:
+        provenance["detailed_instruction_sha256"] = hashlib.sha256(
+            detailed.encode("utf-8")
+        ).hexdigest()
+    sources = {
+        "assembly": "CodeAsPolicy deterministic formatting; no Astra-generated task or plan",
+        "task identifiers": "evaluation cell configuration (suite/task/seed)",
+        "task instruction": (
+            "RoboDojo recorded step-0 instruction, copied verbatim" if instruction else
+            "missing from recorded step 0; no task inferred from the identifier"
+        ),
+        **(
+            {
+                "official task description": (
+                    "RoboDojo recorded step-0 extra_info.detailed_instruction, copied verbatim"
+                )
+            }
+            if detailed is not None
+            else {}
+        ),
+        "task acceptance": acceptance_label,
+        "initial state and images": (
+            "RoboDojo recorded step 0; CodeAsPolicy derives TCP and angles"
+        ),
+        "native action budget": budget_source,
+        "motion capabilities": (
+            "CodeAsPolicy executor at card creation; same fields as "
+            "robo.motion_capabilities(); query again for current support"
+        ),
+    }
     return TaskCard(
         suite=cell.suite, task=cell.task, seed=cell.seed,
         task_language=instruction, object_names=[], images=images,
         max_env_steps=budget, robot=robot, facts=facts,
         initial_state=initial_state, provenance=provenance,
         acceptance=acceptance_contract,
-        sources={
-            "assembly": "CodeAsPolicy deterministic formatting; no Astra-generated task or plan",
-            "task identifiers": "evaluation cell configuration (suite/task/seed)",
-            "task instruction": (
-                "RoboDojo recorded step-0 instruction, copied verbatim" if instruction else
-                "missing from recorded step 0; no task inferred from the identifier"
-            ),
-            "task acceptance": acceptance_label,
-            "initial state and images": (
-                "RoboDojo recorded step 0; CodeAsPolicy derives TCP and angles"
-            ),
-            "native action budget": budget_source,
-            "motion capabilities": (
-                "CodeAsPolicy executor at card creation; same fields as "
-                "robo.motion_capabilities(); query again for current support"
-            ),
-        },
+        detailed_instruction=detailed,
+        sources=sources,
     )

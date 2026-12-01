@@ -51,7 +51,9 @@ ADAPTER = replace(
     name="robodojo_xpl",
     robot_cls=RobodojoOfficialRobot,
     host=f"{__package__ or 'codeaspolicy'}.hosts.xpolicylab_robodojo",
+    knowledge="robodojo_xpl",
     services=_base.ADAPTER.services_novla,
+    auto_terminate_on_success=True,
 )
 
 

@@ -260,6 +260,13 @@ class Steps:
         )
         if "alignment" in source:
             metadata["alignment"] = copy.deepcopy(source["alignment"])
+        extra_info = obs.get("extra_info")
+        detailed_raw = (
+            extra_info.get("detailed_instruction") if isinstance(extra_info, dict) else None
+        )
+        detailed_instruction = (
+            detailed_raw if isinstance(detailed_raw, str) and detailed_raw.strip() else None
+        )
         record = {
             "state": _plain(obs.get("state") or {}),
             "image_state": _plain(obs.get("image_state") or obs.get("state") or {}),
@@ -268,6 +275,8 @@ class Steps:
             "cameras": cameras,
             "observation": metadata,
         }
+        if detailed_instruction is not None:
+            record["detailed_instruction"] = detailed_instruction
         self.records.append(record)
         (folder / "observation.json").write_text(json.dumps(record, indent=2) + "\n")
         return step
@@ -427,20 +436,27 @@ class NativeToolkit:
     def _envelope(self, step: int, tool: str | None, payload: dict[str, Any]) -> dict[str, Any]:
         index = self.state.index(step)
         record = self.state.records[index]
-        return copy.deepcopy({
+        detailed = record.get("detailed_instruction")
+        state_summary: dict[str, Any] = {
+            "state": record["state"],
+            "instruction": record["instruction"],
+            "cameras": record["cameras"],
+            "image_state": record["image_state"],
+        }
+        if detailed is not None:
+            state_summary["detailed_instruction"] = detailed
+        envelope: dict[str, Any] = {
             "step": index,
             "task_language": record["instruction"],
             "terminated": False,
             "truncated": record["truncated"],
-            "state": {
-                "state": record["state"],
-                "instruction": record["instruction"],
-                "cameras": record["cameras"],
-                "image_state": record["image_state"],
-            },
+            "state": state_summary,
             "observation": dict(record["observation"]),
             "log": {"tool": tool, "result": payload},
-        })
+        }
+        if detailed is not None:
+            envelope["detailed_instruction"] = detailed
+        return copy.deepcopy(envelope)
 
     def execute_tool(self, name: str, input_dict: dict[str, Any]) -> dict[str, Any]:
         return self.execute_tool_with_context(name, input_dict, None)

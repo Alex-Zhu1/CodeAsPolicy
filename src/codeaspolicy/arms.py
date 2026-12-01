@@ -1941,6 +1941,29 @@ SCORING_NOTES = {
             "  `finish` with `failure` or `stuck`.",
         ),
     },
+    "auto_final": {
+        "cells": (
+            "- No result carries a `done` or partial-score flag, EXCEPT full completion:\n"
+            "  the evaluation client checks completion on every native action and ends the\n"
+            "  episode automatically (`EpisodeFinished`) the instant 100% of task conditions\n"
+            "  (including returning arms to start poses with open grippers when required) hold.",
+            "- If a cell returns normally after you complete the arrangement and\n"
+            '  `robo.home("both", open_gripper=True)`, at least one condition is NOT yet met:\n'
+            '  do NOT call `finish(status="success", ...)` while step budget safely covers\n'
+            "  re-checking fresh views against every requirement, fixing what is off, and\n"
+            "  homing again.  Partial credit is scored from the final scene at any limit;\n"
+            "  call `finish` only when budget cannot safely cover another fix + `home`, or\n"
+            "  with `failure` / `stuck` when blocked.",
+        ),
+        "program": (
+            "- No result carries a `done` flag while a program runs, EXCEPT full completion:\n"
+            "  the evaluation client checks completion on every native action and ends the\n"
+            "  episode automatically (`EpisodeFinished`) the instant 100% of conditions hold.",
+            '- If `run` continues after `robo.home("both", open_gripper=True)`, at least one\n'
+            "  condition is unmet: re-check fresh views and fix what is off while budget\n"
+            "  permits before calling `finish`.",
+        ),
+    },
 }
 
 
@@ -2106,7 +2129,11 @@ def robot_words(adapter: Any, primitives: str = "full") -> dict[str, str]:
         "svc_nl": f", {head}\n{tail}" if tail else (f", {phrase}" if phrase else ""),
         "show_examples": adapter.show_examples,
         "in_code_checks": checks,
-        "scoring": "live" if getattr(adapter, "live_success", True) else "final",
+        "scoring": getattr(
+            adapter,
+            "scoring_mode",
+            "live" if getattr(adapter, "live_success", True) else "final",
+        ),
     }
 
 

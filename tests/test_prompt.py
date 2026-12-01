@@ -1065,3 +1065,49 @@ def test_show_all_and_bimanual_policy_wrappers_dispatch_on_fake_backend():
         robo.align_feature([0, 0, 0], [0, 0, 0], arm="both", left={}, right={})
     with pytest.raises(ValueError):
         robo.align_feature(arm="both", left={"feature": [0, 0, 0]}, right={"feature": [0, 0, 0], "target": [0, 0, 0]})
+
+
+@pytest.mark.parametrize("robot", ["robodojo_xpl", "robodojo_xpl_rgb"])
+@pytest.mark.parametrize("primitives", ["full", "no-vla", "no-sam"])
+def test_xpolicylab_robodojo_prompts_state_auto_termination_and_post_home_recheck(
+    monkeypatch, robot, primitives
+):
+    from codeaspolicy.play import build_prompt
+    from codeaspolicy.robots import get_adapter
+
+    monkeypatch.delenv("CODEASPOLICY_DELTA_MODEL", raising=False)
+    monkeypatch.delenv("CODEASPOLICY_DELTA_BASE_URL", raising=False)
+
+    assert get_adapter(robot).scoring_mode == "auto_final"
+    assert get_adapter("robodojo").scoring_mode == "final"
+    assert get_adapter("libero").scoring_mode == "live"
+
+    card = TaskCard(
+        suite="arx_x5",
+        task="test",
+        seed=0,
+        task_language="Place each object into its slot, then reset the robot arm.",
+        object_names=[],
+        robot=robot,
+    )
+    cells_text = build_prompt("cells", card, budget_s=900, max_programs=None, primitives=primitives)
+    sys_text = render_prompt(card, budget_s=900, primitives=primitives).system
+
+    for doc in (cells_text, sys_text):
+        assert "Nothing reports" not in doc
+        assert "ends the\n  episode automatically (`EpisodeFinished`)" in doc
+        assert 'robo.home("both", open_gripper=True)' in doc
+        assert "100% task completion ends the episode immediately" in doc
+
+    rpent_card = TaskCard(
+        suite="arx_x5",
+        task="test",
+        seed=0,
+        task_language="Move the block",
+        object_names=[],
+        robot="robodojo",
+    )
+    rpent_cells = build_prompt(
+        "cells", rpent_card, budget_s=900, max_programs=None, primitives="no-sam"
+    )
+    assert "Nothing reports it while you work" in rpent_cells

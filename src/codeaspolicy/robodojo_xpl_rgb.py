@@ -322,6 +322,7 @@ ADAPTER = RobotAdapter(
     services="a SAM3 segmentation service",
     services_novla="a SAM3 segmentation service",
     services_nosam="",
+    auto_terminate_on_success=True,
 )
 
 

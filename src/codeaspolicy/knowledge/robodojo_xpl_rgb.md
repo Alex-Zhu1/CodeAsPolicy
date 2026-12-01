@@ -26,7 +26,7 @@
 - For thin, elevated, or tight last-mile features, inspect `display(robo.crop_grid(...))` and prefer two-view `triangulate` (true 3D with `miss_m < 0.005` m, no plane-height parallax) over single-view `ray_at_z` (pass true surface height `z = z_support + h`). Move obstructing arms aside and re-observe after every contact.
 
 ## Judging progress
-- Nothing reports task success while `run` executes: judge progress from fresh images and robot state.
+- Intermediate actions return no partial-score flag, whereas 100% task completion ends the episode immediately (`EpisodeFinished` on every native step check, including arm reset when required). If code is still running after arrangement + `robo.home("both", open_gripper=True)`, something is unmet: inspect fresh views and fix it while budget remains rather than stopping early.
 - Confirm grasps by seeing the target leave its place and move with the arm (for named lift amounts, add 2–3 cm for sag/slip). Confirm placements after opening and withdrawing: an object on a rim or beside its target is not placed.
 - Final-scene checks are strict: positions within ~1 cm, angles within a few degrees, every named/plural object handled, exact press counts (no extra presses), undisturbed neighbours and upright containers/fixtures, articulated parts pushed to travel end, and liquids poured with the container returned upright. Re-check (`locate` / views) and fix what is off while budget remains.
 - Most tasks require BOTH arms back at their starting pose (within `0.15 m` and `20°`) with BOTH grippers open (`opening > 0.8`, occasionally `> 0.9`) once the scene satisfies the instruction. Complete manipulation before cleanup; establish stable support before releasing and homing.

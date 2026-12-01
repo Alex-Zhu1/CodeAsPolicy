@@ -479,6 +479,7 @@ def dump_card(
         observation=record.get("observation"), image_sources=image_sources,
         observation_artifact=str((toolkit.state.root / "0000" / "observation.json").resolve()),
         acceptance=acceptance,
+        detailed_instruction=record.get("detailed_instruction"),
     )
     (out_dir / "card.json").write_text(card.to_json() + "\n", encoding="utf-8")
     return card

@@ -450,12 +450,16 @@ def dump_card(
             shutil.copyfile(source, target)
             images[camera] = str(target)
             image_sources[camera] = str(source.resolve())
+    detailed_instruction = view.get("detailed_instruction") or summary.get("detailed_instruction")
+    if detailed_instruction is None and isinstance(raw.get("extra_info"), dict):
+        detailed_instruction = raw["extra_info"].get("detailed_instruction")
     card = build_card(
         cell=cell, raw=raw,
         instruction=str(view.get("task_language") or summary.get("instruction") or ""),
         images=images, status=_status(toolkit), primitives=toolkit._primitives, robot="robodojo",
         observation=view.get("observation"), image_sources=image_sources,
         acceptance=acceptance,
+        detailed_instruction=detailed_instruction,
     )
     (out_dir / "card.json").write_text(card.to_json() + "\n", encoding="utf-8")
     return card

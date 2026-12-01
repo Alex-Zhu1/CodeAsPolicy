@@ -372,11 +372,27 @@ def knowledge_text(name: str = "libero", primitives: str = "full", *,
         raise ValueError(
             f"knowledge variant must be one of {KNOWLEDGE_VARIANTS}, got {eff_variant!r}"
         )
-    if name == "robodojo_xpl":
+    is_xpl = name == "robodojo_xpl"
+    if is_xpl:
         name = "robodojo"
     stem = knowledge_stem(name, primitives)
     package = resources.files(__package__ or "codeaspolicy")
     text = package.joinpath(f"knowledge/{stem}.md").read_text(encoding="utf-8")
+    if is_xpl:
+        xpl_progress = (
+            "- Intermediate actions return no partial-score flag, whereas 100% task completion "
+            "ends the episode immediately (`EpisodeFinished` on every native step check, "
+            "including arm reset when required). If code is still running after arrangement + "
+            '`robo.home("both", open_gripper=True)`, something is unmet: inspect fresh views '
+            + ("(`crop_grid`, wrist/head) " if stem.endswith("-nosam") else "")
+            + "and fix it while budget remains rather than stopping early."
+        )
+        for old_line in (
+            "- Nothing reports task success mid-run: judge from fresh views and robot state.",
+            "- Nothing reports task success while `run` executes: judge progress from fresh images and robot state.",
+            "- Nothing reports task success while `run` executes: judge progress from fresh images (`crop_grid`, wrist/head views) and robot state.",
+        ):
+            text = text.replace(old_line, xpl_progress)
     if intent_only is not False and name in {"robodojo", "robodojo_xpl_rgb"}:
         # Share sensing/acceptance facts with the adapter-specific knowledge;
         # legacy controller tuning instructions do not enter the policy prompt.
@@ -434,6 +450,9 @@ class TaskCard:
     #: Supplemental public requirements and their coverage/source, never hidden scoring rules.
     #: The original task_language remains authoritative; an empty list means unspecified.
     acceptance: dict[str, Any] = field(default_factory=dict)
+    #: Official benchmark task description and scoring criteria (e.g. RoboDojo
+    #: ``obs["extra_info"]["detailed_instruction"]``), copied verbatim when supplied.
+    detailed_instruction: str | None = None
 
     def __post_init__(self):
         self.acceptance = normalize_acceptance(self.acceptance)
@@ -468,6 +487,15 @@ class TaskCard:
         known = {f.name for f in fields(cls)}
         return cls(**{k: v for k, v in data.items() if k in known})
 
+    def _render_detailed_instruction(self) -> list[str]:
+        if not isinstance(self.detailed_instruction, str) or not self.detailed_instruction.strip():
+            return []
+        body = "\n".join(
+            f"  {line}" if line else ""
+            for line in self.detailed_instruction.rstrip("\n").splitlines()
+        )
+        return ["- official task description and scoring (verbatim from benchmark):\n" + body]
+
     def render(self, *, compact: bool = False) -> str:
         """Render full audit detail, or a concise startup view without changing stored data."""
         if self.robot != "libero" or self.eef_pos is None or self.gripper_opening is None:
@@ -479,6 +507,7 @@ class TaskCard:
             f"- task: {self.task}",
             f"- seed: {self.seed}",
             f"- task instruction (authoritative): {self.task_language!r}",
+            *self._render_detailed_instruction(),
             f"- movable objects in the scene: {', '.join(self.object_names)}",
             f"- initial gripper position [x, y, z]: [{eef}] m, opening "
             f"{self.gripper_opening:.3f} (open, pointing down)",
@@ -523,6 +552,7 @@ class TaskCard:
         lines += [
             f"- seed: {self.seed}",
             f"- task instruction (authoritative): {self.task_language!r}",
+            *self._render_detailed_instruction(),
         ]
         if self.object_names:
             lines.append(f"- objects named by the benchmark: {', '.join(self.object_names)}")
@@ -721,6 +751,19 @@ SCORING_NOTES = {
         "- Once the simulator step budget is exhausted, every further motion call\n"
         "  raises `EpisodeFinished` (a BaseException): just return.",
     ),
+    "auto_final": (
+        "- No method returns a `done` flag while `run` executes, EXCEPT full completion:\n"
+        "  the evaluation client checks completion on every native action and ends the\n"
+        "  episode automatically (`EpisodeFinished`) the instant 100% of task conditions\n"
+        "  (including arm reset when required) hold.  If `run` continues after\n"
+        '  `robo.home("both", open_gripper=True)`, at least one condition is unmet:\n'
+        "  re-check fresh views and fix it while budget remains.",
+        "- `run` is also stopped by an uncaught exception, by the host's wall-clock\n"
+        "  budget of {budget_s} s or by the simulator step budget ({max_env_steps} steps);\n"
+        "  partial credit is judged from the scene as it stands then.",
+        "- Once full completion or the simulator step budget ends the episode, every\n"
+        "  further motion call raises `EpisodeFinished` (a BaseException): just return.",
+    ),
 }
 
 
@@ -752,7 +795,12 @@ def render_prompt(
         if hasattr(adapter, "services_for")
         else (adapter.services if primitives == "full" else adapter.services_novla)
     )
-    scoring_head, scoring_limits, scoring_tail = SCORING_NOTES[bool(adapter.live_success)]
+    scoring_key = (
+        "auto_final"
+        if getattr(adapter, "scoring_mode", None) == "auto_final"
+        else bool(adapter.live_success)
+    )
+    scoring_head, scoring_limits, scoring_tail = SCORING_NOTES[scoring_key]
     contract = CONTRACT.format(
         budget_s=budget_s,
         max_env_steps=max_env_steps,

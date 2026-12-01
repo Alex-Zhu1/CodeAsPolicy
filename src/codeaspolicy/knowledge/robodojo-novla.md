@@ -15,18 +15,18 @@
 - In dynamic scenes or tasks with a benchmark-driven third arm, keep both arms at their starting poses and call `robo.wait(steps=..., until_scene_still=True, still_steps=12)` while watching `cam_head` until the third arm both finishes acting and fully retracts to rest; always reserve `>= 25–30` native steps for final `robo.home("both", open_gripper=True)` cleanup.
 
 ## Perception
-- Take `view = robo.snapshot()` (or `refresh=True`) and pass `step=view['step']` to `image` and `observation_id=view['observation_id']` to `locate`, `segment`, `back_project`, `crop_grid`, `ray_at_z`, `triangulate`, and `camera_meta` so images, depth, and calibration match one capture. Always check `robo.require_current(result)` before acting on coordinates; motion invalidates currentness.
-- Three 640x480 cameras: `cam_head` (global layout/identity) and `cam_left_wrist` / `cam_right_wrist` (close-up pre-grasp/hold). Pixels are `(row, col)` (row 0 top, col 0 left).
-- `locate(text, camera)` uses SAM3 + depth for 3D `center_xyz`, `top_z`, footprint, and `grasp_yaw` (verify the mask against the image; handles/spouts shift `center_xyz`; occlusion shrinks the measured footprint). `segment` + `back_project` measure arbitrary pixels.
-- For tight last-mile features, inspect `display(robo.crop_grid(...))` and prefer two-view `triangulate` (true 3D with `miss_m < 0.005` m, no plane-height parallax) over single-view `ray_at_z` (when using `ray_at_z`, pass the true surface height `z = z_support + h`, not bare table height). Move obstructing arms aside and re-observe after every contact.
+- Take `view = robo.snapshot()` (or `refresh=True`); pass `step=view['step']` to `image` and `observation_id=view['observation_id']` to `locate`, `segment`, `back_project`, `crop_grid`, `ray_at_z`, `rays_at_z`, `match_shapes`, `stereo_elevation`, `match_cavities`, `triangulate`, and `camera_meta`. Check `robo.require_current(result)`; motion invalidates currentness.
+- Three 640x480 views: `cam_head` (global) and `cam_left_wrist` / `cam_right_wrist` (close-up). Pixels are `(row, col)` (0,0 top-left).
+- `locate(text, camera)` uses SAM3 + depth for 3D `center_xyz`, `top_z`, footprint, and `grasp_yaw` (verify mask vs image; handles/occlusion shift footprint). `segment` + `back_project` measure pixels.
+- For tight features or after any tip/drop, inspect `display(robo.crop_grid(...))` and prefer two-view `triangulate` (`miss_m < 0.005` m) over single-view `ray_at_z` (pass true `z = z_support + h`, never stale height). Clear obstructing arms and re-observe after contact.
 
 ## Judging progress
-- Nothing reports task success while `run` executes: judge progress from fresh images and robot state.
-- Confirm grasps by seeing the target leave its place and move with the arm (for named lift amounts, add 2–3 cm for sag/slip). Confirm placements after opening and withdrawing: an object on a rim or beside its target is not placed.
-- Final-scene checks are strict: positions within ~1 cm, angles within a few degrees, every named/plural object handled, exact press counts (no extra presses), undisturbed neighbours and upright containers/fixtures, articulated parts pushed to travel end, and liquids poured with the container returned upright. Re-check (`locate` / views) and fix what is off while budget remains.
-- Most tasks require BOTH arms back at their starting pose (within `0.15 m` and `20°`) with BOTH grippers open (`opening > 0.8`, occasionally `> 0.9`) once the scene satisfies the instruction. Complete manipulation before cleanup; establish stable support before releasing and homing.
+- Nothing reports task success mid-run: judge from fresh views and robot state.
+- Confirm grasps by seeing the object move with the arm (add 2–3 cm lift for sag/slip) and placements after opening + withdrawing (on a rim or beside target is not placed).
+- Final checks are strict (~1 cm, a few deg, all named/plural items handled, exact press counts, undisturbed upright neighbours, articulated parts at travel end, containers returned upright after pouring). Re-check and fix while budget remains.
+- Most tasks require BOTH arms back at start pose (`<= 0.15 m`, `<= 20°`) with BOTH grippers open (`opening > 0.8`, sometimes `> 0.9`) once satisfied. Ensure stable support before releasing and homing.
 
 ## Safety and recovery
-- There is one episode and no reset: inspect the scene after motion, stop if an object is unstable or an arm is obstructed, and recover in place (an object off the table may be unrecoverable).
-- After any failed step, name the cause (wrong object, missed grasp, slip, unreachable target, rim contact, premature release) and change one meaningful variable; never repeat the same failing call twice.
-- Verify fresh clearance and observations before every recovery move.
+- One episode, no reset: inspect after motion, stop if unstable/obstructed, and recover in place.
+- After any failure, diagnose the cause (wrong target, missed grasp, slip, IK limit, rim contact, early release) and change one variable; never repeat an identical failing call.
+- Re-observe and verify clearance before every recovery move.

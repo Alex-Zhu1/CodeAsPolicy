@@ -280,3 +280,67 @@ def test_dump_card_loads_packaged_robodojo_acceptance_catalog_by_default(tmp_pat
     assert "do not pick up and relocate the matching hand tiles" in compact
     assert "standing upright at the right end of the front hand row" in compact
     assert "mahjong9" not in compact and "0.319" not in compact
+
+
+@pytest.mark.parametrize(
+    "module",
+    ["rpent_robodojo", "xpolicylab_robodojo", "xpolicylab_robodojo_rgb"],
+)
+def test_hosts_plumb_extra_info_detailed_instruction_verbatim_and_omit_when_absent(
+    tmp_path, module
+):
+    from codeaspolicy.play import build_prompt
+
+    env, _, host = station(tmp_path)
+    detailed = (
+        "Task Overview: Place all tools into matching cavities.\n"
+        "Scoring: 25 pts per tool fully seated with grippers open; 100 pts with arm reset."
+    )
+    obs = env.get_obs()
+    obs["extra_info"] = {"detailed_instruction": detailed}
+    step = host._record(obs, host._status())
+    host.state.records[0] = host.state.records[step]
+
+    toolkit = host
+    if module == "rpent_robodojo":
+        toolkit = SimpleNamespace(
+            state=host.state,
+            _primitives=host._primitives,
+            execute_tool=lambda name, args: SimpleNamespace(result=host.execute_tool(name, args)),
+        )
+    card = import_module(f"codeaspolicy.hosts.{module}").dump_card(
+        toolkit, Cell("arx_x5", "example", 0), tmp_path
+    )
+    assert card.detailed_instruction == detailed
+    assert (
+        card.provenance["detailed_instruction_sha256"]
+        == hashlib.sha256(detailed.encode("utf-8")).hexdigest()
+    )
+    assert "extra_info.detailed_instruction" in card.sources["official task description"]
+    assert TaskCard.from_json(tmp_path / "card.json") == card
+
+    for rendered in (
+        card.render(),
+        card.render(compact=True),
+        build_prompt("cells", card, budget_s=900, max_programs=None, primitives="no-sam"),
+    ):
+        assert "- official task description and scoring (verbatim from benchmark):" in rendered
+        assert "  Task Overview: Place all tools into matching cavities." in rendered
+        assert (
+            "  Scoring: 25 pts per tool fully seated with grippers open; 100 pts with arm reset."
+            in rendered
+        )
+
+    blank_card = build_card(
+        cell=Cell("arx_x5", "example", 0),
+        raw={"extra_info": {"detailed_instruction": "   \n  "}},
+        instruction="Move the block",
+        images={},
+        status={"step_limit": 100},
+        primitives=host._primitives,
+        robot="robodojo_xpl_rgb",
+    )
+    assert blank_card.detailed_instruction is None
+    assert "detailed_instruction_sha256" not in blank_card.provenance
+    assert "official task description" not in blank_card.sources
+    assert "official task description and scoring" not in blank_card.render(compact=True)

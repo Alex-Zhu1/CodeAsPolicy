@@ -515,3 +515,97 @@ def test_thin_object_drop_fuse_gentle_reorient_and_bimanual_both(tmp_path):
         assert counter["n"] <= 5, f"expected dual drop early stop, took {counter['n']} steps"
     finally:
         env.take_action = orig_take
+
+
+def test_both_keep_relative_and_compact_delta_settle(tmp_path):
+    env, robo, _ = station(tmp_path)
+    robo._max_env_steps = 300
+    env.grips["left"] = 1.0
+    env.grips["right"] = 1.0
+
+    # Stage both arms cleanly in a symmetric grasp configuration.
+    robo.both(
+        left={"xyz": (-0.14, -0.18, 0.86), "pitch": 75, "yaw": 0},
+        right={"xyz": (0.14, -0.18, 0.86), "pitch": 75, "yaw": 0},
+    )
+    st0 = robo.state()
+    sep0 = np.asarray(st0.right.tcp_pos) - np.asarray(st0.left.tcp_pos)
+
+    # 1. Rigid translation with keep_relative=True succeeds on synchronized Cartesian lines
+    #    and preserves inter-arm offset within <= 2 mm.
+    dry_rel = robo.both(
+        left={"by": (0.0, 0.0, 0.05), "gentle": True},
+        right={"by": (0.0, 0.0, 0.05), "gentle": True},
+        keep_relative=True,
+        dry_run=True,
+    )
+    assert dry_rel["left"].reached and dry_rel["right"].reached
+    assert dry_rel["left"].planned_path == "line" and dry_rel["right"].planned_path == "line"
+
+    live_rel = robo.both(
+        left={"by": (0.0, 0.0, 0.05), "gentle": True},
+        right={"by": (0.0, 0.0, 0.05), "gentle": True},
+        keep_relative=True,
+    )
+    assert live_rel["left"].reached and live_rel["right"].reached
+    st1 = robo.state()
+    sep1 = np.asarray(st1.right.tcp_pos) - np.asarray(st1.left.tcp_pos)
+    assert float(np.linalg.norm(sep1 - sep0)) < 0.002
+
+    # 2. Non-rigid targets that change relative pose (> 1 cm) are rejected in 0 steps.
+    pre_steps = len(env.actions)
+    with pytest.raises(NotExecuted, match="relative_pose_constraint"):
+        robo.both(
+            left={"by": (0.0, 0.0, 0.04)},
+            right={"by": (0.0, 0.0, -0.04)},
+            keep_relative=True,
+        )
+    assert len(env.actions) == pre_steps
+
+    # 3. Live drift fuse: if one arm stalls mid-carry under keep_relative=True, both stop
+    #    immediately and raise Blocked instead of pulling the held object apart.
+    env.frozen = "right"
+    try:
+        with pytest.raises(Blocked):
+            robo.both(
+                left={"by": (0.0, 0.0, -0.05), "gentle": True},
+                right={"by": (0.0, 0.0, -0.05), "gentle": True},
+                keep_relative=True,
+            )
+    finally:
+        env.frozen = None
+
+    # 4. Dual compact_delta settle-tick parity: if the final step of a dual contact=True
+    #    compact delta move lags > 3 mm shy, move_pose_both issues one extra settle tick.
+    robo.both(
+        left={"xyz": (-0.14, -0.18, 0.86), "pitch": 75, "yaw": 0},
+        right={"xyz": (0.14, -0.18, 0.86), "pitch": 75, "yaw": 0},
+    )
+    dry_cd = robo.both(
+        left={"by": (0.0, 0.0, -0.02), "contact": True},
+        right={"by": (0.0, 0.0, -0.02), "contact": True},
+        dry_run=True,
+    )
+    planned_cd = dry_cd["left"].steps_used
+    orig_take = env.take_action
+    lag_state = {"n": 0}
+
+    def lag_once_before_settle(action):
+        lag_state["n"] += 1
+        if lag_state["n"] == planned_cd:
+            # Skip updating joints on the last planned step so TCP sits ~5 mm shy (> 3 mm),
+            # triggering the 1-step compact_delta settle tick on step planned_cd + 1.
+            env.actions.append(action)
+            return
+        orig_take(action)
+
+    env.take_action = lag_once_before_settle
+    try:
+        cd_res = robo.both(
+            left={"by": (0.0, 0.0, -0.02), "contact": True},
+            right={"by": (0.0, 0.0, -0.02), "contact": True},
+        )
+        assert cd_res["left"].reached and cd_res["right"].reached
+        assert cd_res["left"].steps_used == planned_cd + 1
+    finally:
+        env.take_action = orig_take

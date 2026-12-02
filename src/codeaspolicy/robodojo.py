@@ -1163,7 +1163,10 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         "state": "Current state of both arms (`left`/`right` TCP [x,y,z], `pitch`/`yaw`/`roll` deg, `gripper` 0..1).",
         "image": "Current RGB `uint8` array `(480, 640, 3)`; pixels are `(row, col)`.",
         "look": "Capture/attach view(s) in 0 steps (`'cam_head'|'cam_left_wrist'|'cam_right_wrist'|'all'|list`); `grid=True`, `crop=(r0,c0,r1,c1)`, `zoom`, `marks=[(r,c,'t')|('world',xyz,'t')]`, `tile=True`.",
-        "both": "Move both arms on one clock (`max(left, right)` steps, inter-arm clearance checked); each arg is `None` or a `goto`-kwargs dict (or `{'grip': ...}`). `dry_run=True` checks in 0 steps; raises `NotExecuted`/`Blocked`/`Dropped`.",
+        "to_world": "Map `(row, col)` to 3D `WorldSpot` (0 steps): `pair=(cam2, rc2)` triangulates; `z=...` intersects plane (default `0.765`).",
+        "goto": "Move `arm` (`'left'|'right'`) TCP to `xyz` and/or `by=(dx,dy,dz)`; omitted angles keep current; `grip='open'|'close'|None|0..1`; `path='auto'|'line'|'swing'`; `dry_run=True` (0 steps); `contact=True` (<=6.5 cm delta + stall stop + table touch); `gentle=True` (low-impact carry). Raises `NotExecuted`/`Blocked`/`Dropped`.",
+        "both": "Move both arms on one clock (`max` steps, 3D clearance checked); `left`/`right`: `None` or `goto`-kwargs dict (or `{'grip':...}`); `keep_relative=True` holds rigid inter-arm pose; `dry_run=True` (0 steps). Raises `NotExecuted`/`Blocked`/`Dropped`.",
+        "gripper": "Close/open `'left'`, `'right'`, or `'both'` (`'close'|'open'|0..1`); returns `Gripper` (`.opening`, `.width_m`, `.holding`). Raises `Blocked` if wedged.",
         "home": "Lift clear if low and return `'left'`, `'right'`, or `'both'` to start pose (`open_gripper=True` opens first).",
         "wait": "Hold pose for `steps` native actions (`until_scene_still=True` stops once still).",
         "stereo_elevation": "0-step height map `z(x, y)` over `(x_min, x_max, y_min, y_max)` from >=2 `robo.state()` views.",
@@ -3447,15 +3450,17 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         left: Any = None,
         right: Any = None,
         *,
+        keep_relative: bool = False,
         dry_run: bool = False,
     ) -> dict[str, Move]:
         """Move both arms together on one native clock (costs ``max(left, right)`` steps, checked for inter-arm clearance).
 
         Each of ``left`` / ``right`` is ``None`` (hold) or a dict of ``goto`` kwargs (``xyz``, ``by``, ``pitch``, ``yaw``, ``roll``, ``grip``, ``path``, ``contact``, ``gentle``), or ``{'grip': ...}`` alone.
+        ``keep_relative=True`` preserves the initial relative TCP transform between both arms (rigid two-handed carry).
         ``dry_run=True`` validates both paths in 0 steps. Returns ``{'left': Move, 'right': Move}``; raises ``NotExecuted``, ``Blocked``, or ``Dropped``.
         """
-        if type(dry_run) is not bool:
-            raise ValueError("dry_run must be bool")
+        if type(dry_run) is not bool or type(keep_relative) is not bool:
+            raise ValueError("dry_run and keep_relative must be bool")
         if left is None and right is None:
             raise ValueError("both() requires at least one of left or right")
 
@@ -3463,6 +3468,8 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         requested = [a for a in self.ARMS if raw_specs[a] is not None]
         cur_state = self.state()
         host_payload: dict[str, Any] = {}
+        if keep_relative:
+            host_payload["keep_relative"] = True
         targets: dict[str, tuple[float, float, float]] = {}
         grip_open: dict[str, bool] = {}
         contacts: dict[str, bool] = {}
@@ -3563,6 +3570,8 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
 
         for arm in requested:
             m = moves[arm]
+            if m.stop_reason == "relative_pose_constraint":
+                raise Blocked("\n".join(repr(moves[a]) for a in requested))
             if not contacts[arm] and not m.reached:
                 empty_down = (
                     grip_open[arm]

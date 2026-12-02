@@ -975,6 +975,7 @@ def move_pose_both(
     left: dict[str, Any] | None = None,
     right: dict[str, Any] | None = None,
     *,
+    keep_relative: bool = False,
     preview: bool = False,
 ) -> dict[str, Any]:
     """Move both arms together on one native action clock (the tool behind ``robo.both``).
@@ -983,8 +984,12 @@ def move_pose_both(
     (``xyz``, ``pitch``, ``yaw``, ``roll``, ``gripper``, ``opening``, ``path``, ``contact``,
     ``gentle``, ``empty_transit``, ``close_delta``, ``grip_only``). Both arms are validated
     for IK, table clearance, and 3D inter-arm envelope clearance BEFORE either moves; total
-    steps scale with ``max(left_steps, right_steps)`` instead of their sum.
+    steps scale with ``max(left_steps, right_steps)`` instead of their sum. When
+    ``keep_relative=True``, both arms follow synchronized Cartesian lines that preserve
+    their initial relative TCP transform (within 10 mm / 5 deg planned, 15 mm / 7.5 deg live).
     """
+    if type(keep_relative) is not bool:
+        return {"error": "keep_relative must be bool"}
     specs_in: dict[str, dict[str, Any] | None] = {"left": left, "right": right}
     if left is None and right is None:
         return {"error": "move_pose_both requires at least one of left or right"}
@@ -995,6 +1000,14 @@ def move_pose_both(
     state = _obs(primitives)["state"]
     initial = {a: _joints(state, a) for a in ARMS}
     initial_open = {a: _opening(state, a) for a in ARMS}
+    rel0 = np.linalg.inv(_pose_of("left", initial["left"])) @ _pose_of("right", initial["right"])
+
+    def _rel_drift(pose_l: np.ndarray, pose_r: np.ndarray) -> tuple[float, float]:
+        actual = np.linalg.inv(pose_l) @ pose_r
+        return (
+            float(np.linalg.norm(actual[:3, 3] - rel0[:3, 3])),
+            float(kin.rotation_error(actual[:3, :3], rel0[:3, :3])),
+        )
     last_cmds = getattr(primitives, "_grip_commands", None) or {}
     getter = getattr(primitives.env, "get_status", None)
     status = getter() if callable(getter) else {}
@@ -1059,7 +1072,7 @@ def move_pose_both(
             }
             continue
 
-        p_str = str(sp.get("path", "auto"))
+        p_str = "line" if keep_relative else str(sp.get("path", "auto"))
         if p_str not in ("auto", "line", "joint"):
             return {"error": f"{arm}: path must be 'auto', 'line' or 'joint'"}
         path_req[arm] = p_str
@@ -1184,9 +1197,14 @@ def move_pose_both(
             arm_profile[arm] = {"velocity": 1.0, "acceleration": 4.0, "jerk": 40.0}
 
         empty_a = initial_open[arm] >= OPEN_FOR_HALF_TURN and g_val != 0.0
-        may_flip = empty_a and any(angle is not None for angle in (pitch_a, yaw_a, roll_a))
+        may_flip = (
+            not keep_relative
+            and empty_a
+            and any(angle is not None for angle in (pitch_a, yaw_a, roll_a))
+        )
         high_empty_swing = bool(
-            verified_empty
+            not keep_relative
+            and verified_empty
             and p_str == "auto"
             and start_xyz[arm][2] >= 0.805
             and xyz_a[2] >= 0.805
@@ -1309,6 +1327,18 @@ def move_pose_both(
     if reject_reason is not None:
         return _reject_both(reject_reason, stop_reason="ik_path_rejected")
 
+    if keep_relative:
+        end_dm, end_ddeg = _rel_drift(
+            _pose_of("left", arm_ways["left"][-1]),
+            _pose_of("right", arm_ways["right"][-1]),
+        )
+        if end_dm > 0.01 or end_ddeg > 5.0:
+            return _reject_both(
+                f"relative_pose_constraint: targets change initial inter-arm pose by "
+                f"{end_dm * 1000.0:.1f} mm / {end_ddeg:.1f} deg (limit 10 mm / 5 deg)",
+                stop_reason="relative_pose_constraint",
+            )
+
     clock = None if any_native_req else trajectory_tools.backend(primitives)
     any_moving = any(moving.values())
     any_compact = any(compact_delta.values())
@@ -1329,6 +1359,15 @@ def move_pose_both(
                 def check(joints: dict[str, Sequence[float]]) -> None:
                     primitives._check_cancelled()
                     trajectory_tools.check_joints(joints, start=initial)
+                    if keep_relative:
+                        dm, ddeg = _rel_drift(
+                            _pose_of("left", joints["left"]),
+                            _pose_of("right", joints["right"]),
+                        )
+                        if dm > 0.01 or ddeg > 5.0:
+                            raise ValueError(
+                                "relative_pose_constraint: timed substep changes arm relationship"
+                            )
                     for a in l_arms:
                         pose = _pose_of(a, joints[a])
                         begin = _pose_of(a, initial[a])
@@ -1360,7 +1399,7 @@ def move_pose_both(
             except ValueError as exc:
                 msg = str(exc)
                 retried = False
-                if "tolerance" in msg:
+                if "tolerance" in msg and not keep_relative:
                     for a in ARMS:
                         if moving[a] and path_req[a] == "auto" and arm_taken[a] == "line":
                             jw, jt, jwhy, jnt = _plan(a, initial[a], arm_goal[a], "joint", start_joints)
@@ -1378,6 +1417,8 @@ def move_pose_both(
                         sr = (
                             "timed_path_exceeds_native_step_budget"
                             if str(exc2) == "timed_path_exceeds_native_step_budget"
+                            else "relative_pose_constraint"
+                            if "relative_pose_constraint" in str(exc2)
                             else "trajectory_validation_failed"
                         )
                         return _reject_both(str(exc2), stop_reason=sr, traj=tb)
@@ -1386,6 +1427,8 @@ def move_pose_both(
                     sr = (
                         "timed_path_exceeds_native_step_budget"
                         if msg == "timed_path_exceeds_native_step_budget"
+                        else "relative_pose_constraint"
+                        if "relative_pose_constraint" in msg
                         else "trajectory_validation_failed"
                     )
                     return _reject_both(msg, stop_reason=sr, traj=tb)
@@ -1490,6 +1533,25 @@ def move_pose_both(
             traj=traj_meta,
         )
 
+    # Pre-dispatch relative-pose validation on native/hybrid waypoints as well.
+    if keep_relative and commands:
+        for cmd in commands:
+            samples = []
+            blk = cmd.get("trajectory")
+            if blk:
+                for row in blk["positions"]:
+                    samples.append((row[:6], row[6:12]))
+            samples.append((cmd["joints"]["left"], cmd["joints"]["right"]))
+            for ql_s, qr_s in samples:
+                dm, ddeg = _rel_drift(_pose_of("left", ql_s), _pose_of("right", qr_s))
+                if dm > 0.01 or ddeg > 5.0:
+                    return _reject_both(
+                        f"relative_pose_constraint: planned path changes inter-arm pose by "
+                        f"{dm * 1000.0:.1f} mm / {ddeg:.1f} deg (limit 10 mm / 5 deg)",
+                        stop_reason="relative_pose_constraint",
+                        traj=traj_meta,
+                    )
+
     # Pre-dispatch 3D inter-arm envelope clearance check over every waypoint & substep.
     if commands and callable(getattr(kin, "inter_arm_violations", None)):
         from .robodojo_coordination import check_inter_arm_ways
@@ -1543,6 +1605,7 @@ def move_pose_both(
     # Execute synchronized dual-arm commands on one native clock.
     steps = settle_steps = 0
     tracking_failed = False
+    rel_failed = False
     dropped_arms: set[str] = set()
     stalled_arms: set[str] = set()
     drop_floors = {
@@ -1609,6 +1672,11 @@ def move_pose_both(
                     stall_streak[a] = 0
             if stalled_arms:
                 break
+            if keep_relative:
+                dm_live, ddeg_live = _rel_drift(actual_p["left"], actual_p["right"])
+                if dm_live > 0.015 or ddeg_live > 7.5:
+                    rel_failed = True
+                    break
             if not tracked_arms:
                 break
             decision = tracker.assess(
@@ -1633,11 +1701,44 @@ def move_pose_both(
             if decision != "correct":
                 break
             corrective = True
-        if dropped_arms or stalled_arms or tracking_failed or _spent(status):
+        if dropped_arms or stalled_arms or rel_failed or tracking_failed or _spent(status):
             break
 
+    # Parity with single-arm move_pose: one settle tick if any compact_delta arm is > 3 mm shy.
+    if (
+        not dropped_arms
+        and not stalled_arms
+        and not rel_failed
+        and not tracking_failed
+        and not _spent(status)
+        and any(
+            compact_delta[a]
+            and float(
+                np.linalg.norm(
+                    kin.tcp(kin.fk(a, _joints(state, a))) - planned_endpoints[a][:3, 3]
+                )
+            )
+            > 0.003
+            for a in ARMS
+        )
+    ):
+        state, status = _act(
+            primitives,
+            state,
+            {a: arm_ways[a][-1] for a in ARMS},
+            grip_cmd,
+            None,
+        )
+        steps += 1
+
     # Finish any grip-only arm stroke if the motion finished before the fingers settled.
-    if not dropped_arms and not stalled_arms and not tracking_failed and not _spent(status):
+    if (
+        not dropped_arms
+        and not stalled_arms
+        and not rel_failed
+        and not tracking_failed
+        and not _spent(status)
+    ):
         pending_grips = {
             a: grip_cmd[a]
             for a in ARMS
@@ -1680,10 +1781,14 @@ def move_pose_both(
         a_stalled = a in stalled_arms
         if moving[a]:
             a_reached = bool(
-                not dropped_arms and not tracking_failed and dist <= ARRIVE_M and turn <= ARRIVE_DEG
+                not dropped_arms
+                and not rel_failed
+                and not tracking_failed
+                and dist <= ARRIVE_M
+                and turn <= ARRIVE_DEG
             )
         else:
-            a_reached = bool(not dropped_arms and not tracking_failed)
+            a_reached = bool(not dropped_arms and not rel_failed and not tracking_failed)
         if specs_in[a] is not None and not a_reached:
             all_reached = False
         planned_pt = kin.tcp(kin.fk(a, arm_ways[a][-1]))
@@ -1696,6 +1801,8 @@ def move_pose_both(
             )
         elif a_stalled:
             a_note = "compact contact move stopped cleanly on resistance"
+        elif rel_failed:
+            a_note = "dual trajectory interrupted: relative inter-arm pose drifted beyond tolerance"
         elif tracking_failed:
             a_note = "dual trajectory interrupted by measured tracking error"
         arm_results[a].update(
@@ -1715,6 +1822,8 @@ def move_pose_both(
                 if dropped_arms
                 else "contact_stall"
                 if stalled_arms
+                else "relative_pose_constraint"
+                if rel_failed
                 else _episode_stop_reason(status)
                 if _spent(status)
                 else "tracking_error"
@@ -1750,6 +1859,8 @@ def move_pose_both(
             if dropped_arms
             else "contact_stall"
             if stalled_arms
+            else "relative_pose_constraint"
+            if rel_failed
             else _episode_stop_reason(status)
             if _spent(status)
             else "tracking_error"
@@ -3899,6 +4010,7 @@ SPECS["move_pose_both"] = {
         "properties": {
             "left": {"type": ["object", "null"]},
             "right": {"type": ["object", "null"]},
+            "keep_relative": {"type": "boolean"},
         },
         "required": [],
     },

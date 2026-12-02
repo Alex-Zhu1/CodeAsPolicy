@@ -466,27 +466,10 @@ def parameterize(start, path, clock, profile=None, *, max_actions=10000, check=N
     return ways, estimate
 
 
-def _tip_z(arm, q):
-    tip = kin.frames(arm, q)[-1]
-    return float(tip[2, 3] + tip[2, 0] * max(kin.TCP_OFFSET, kin.TIP_OFFSET))
-
-
-def _tip_resting_start(arm, q):
-    """Only the fingertips sit under the floor, within the guarded table-touch band."""
-    return (kin.clearance_violations(arm, q) == ["fingertips"]
-            and not kin.clearance_violations(arm, q, allow_table_touch=True))
-
-
 def check_joints(joints, *, start=None):
     """Allow tiny measured start errors to hold/recover, never to grow further out."""
     for arm in kin.ARMS:
-        bad = kin.clearance_violations(arm, joints[arm])
-        if bad == ["fingertips"] and start is not None and _tip_resting_start(arm, start[arm]):
-            # A measured start may rest a hair under the fingertip floor (settling after a
-            # grasp at the lowest accepted height); it may hold or rise, never go lower.
-            if _tip_z(arm, joints[arm]) >= _tip_z(arm, start[arm]) - 1e-6:
-                bad = []
-        if bad:
+        if kin.clearance_violations(arm, joints[arm]):
             raise ValueError(f"{arm}: timed trajectory intersects table")
         for i, (value, (lo, hi)) in enumerate(zip(joints[arm], kin.JOINT_LIMITS, strict=True)):
             initial = start[arm][i] if start is not None else value

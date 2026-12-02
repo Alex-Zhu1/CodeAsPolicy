@@ -144,6 +144,11 @@ HOLD_COLLAPSE_FROM_OPENING = 0.015
 #: Gentle carry / rotation profile: keeps low-impact acceleration (3.0) and jerk (40.0)
 #: unchanged while allowing 1.2 rad/s steady cruise so large rotations don't exhaust step budgets.
 GENTLE_MOTION: dict[str, float] = {"velocity": 1.2, "acceleration": 3.0, "jerk": 40.0}
+#: Joint-knot simplification tolerance (rad) for C2 line trajectories: merges redundant 2 cm
+#: collinear IK knots that otherwise trigger artificial jerk spikes, while every 4 ms substep
+#: remains strictly validated against the 3 mm Cartesian line and 1 deg orientation tolerances
+#: (with automatic 1e-10 refit if any substep ever leaves tolerance).
+LINE_SIMPLIFY_TOL_RAD = 0.01
 #: The width of what is held at a measured opening, metres: GRIP_ZERO_M + GRIP_SPAN_M x
 #: opening.  Fitted in the simulator to cubes of 3.0 and 3.5 cm held across two faces
 #: (openings 0.254 and 0.300) and across the diagonal (0.368 and 0.433) and to an 8 cm bottle
@@ -747,6 +752,7 @@ def move_pose(
                     initial, [{**initial, arm: way} for way in cur_ways], clock, motion,
                     max_actions=remaining, check=check,
                     line_tolerance_m=0.003 if cur_taken == "line" else None,
+                    _simplify_tolerance=LINE_SIMPLIFY_TOL_RAD if cur_taken == "line" else 1e-4,
                 )
 
             try:
@@ -1346,6 +1352,7 @@ def move_pose_both(
                     line_tolerance_m=0.003 if l_arms else None,
                     arm_profiles=arm_profile,
                     line_arms=l_arms,
+                    _simplify_tolerance=LINE_SIMPLIFY_TOL_RAD if l_arms else 1e-4,
                 )
 
             try:
@@ -1415,6 +1422,7 @@ def move_pose_both(
                     check=check_t,
                     line_tolerance_m=0.003 if t_line else None,
                     line_arms=t_line,
+                    _simplify_tolerance=LINE_SIMPLIFY_TOL_RAD if t_line else 1e-4,
                 )
             except ValueError as exc:
                 tb = exc.trajectory if isinstance(exc, trajectory_tools.TrajectoryBudgetError) else None

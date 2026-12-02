@@ -125,6 +125,9 @@ def test_slim_api_surface_prunes_ceremony_and_cuts_prompt_size(monkeypatch):
     assert "request_id" not in slim_prompt
     assert "action_history" not in slim_prompt
     assert "observation IDs" not in slim_prompt
+    assert "robo.motion_capabilities()" not in slim_prompt
+    assert "robo.motion_capabilities()" not in bundle.user
+    assert "execute_motion(" not in slim_prompt
     assert "NotExecuted" in slim_ref and "Blocked" in slim_ref and "Dropped" in slim_ref
     assert "gentle=True" in slim_know and "contact=True" in slim_know
 
@@ -236,12 +239,15 @@ def test_slim_seals_legacy_methods_clears_unresolved_guard_and_auto_falls_back_t
 
     orig_param = traj_mod.parameterize
 
-    def reject_line_once(initial, waypoints, clock, motion=None, *, max_actions=10000, check=None, line_tolerance_m=None):
+    def reject_line_once(
+        initial, waypoints, clock, motion=None, *, max_actions=10000, check=None,
+        line_tolerance_m=None, **kw
+    ):
         if line_tolerance_m is not None:
             raise ValueError("smoothed trajectory leaves Cartesian line tolerance")
         return orig_param(
             initial, waypoints, clock, motion,
-            max_actions=max_actions, check=check, line_tolerance_m=line_tolerance_m,
+            max_actions=max_actions, check=check, line_tolerance_m=line_tolerance_m, **kw,
         )
 
     traj_mod.parameterize = reject_line_once
@@ -397,16 +403,19 @@ def test_thin_object_drop_fuse_gentle_reorient_and_bimanual_both(tmp_path):
     env.grips["left"] = 1.0
     env.grips["right"] = 1.0
 
-    # 1. Exact insert_key Call #13 profile check: gentle=True (v=1.2, a=3.0, j=40.0) cuts the
-    #    180-deg roll + 90-deg pitch reorientation from 229 steps to <= 115 steps while keeping
-    #    short 10 cm gentle lifts unchanged at >= 50 steps (low peak accel/jerk preserved).
+    # 1. Exact insert_key Call #13 profile check: gentle=True (v=1.2, a=3.0, j=40.0) with
+    #    LINE_SIMPLIFY_TOL_RAD=0.01 cuts the 180-deg roll + 90-deg pitch reorientation from
+    #    229 steps to <= 115 steps and compresses a 10 cm vertical gentle lift to <= 38 steps
+    #    while strictly keeping peak acceleration <= 3.0 and jerk <= 40.0.
     robo.goto("left", (-0.112, -0.216, 0.878), pitch=90, yaw=-90)
     reorient_dry = robo.goto(
         "left", (-0.10, -0.18, 0.90), pitch=0, yaw=-90, roll=180, gentle=True, dry_run=True
     )
     assert reorient_dry.reached and reorient_dry.steps_used <= 115
     lift_dry = robo.goto("left", (-0.112, -0.216, 0.98), pitch=90, yaw=-90, gentle=True, dry_run=True)
-    assert lift_dry.reached and lift_dry.steps_used >= 50
+    assert lift_dry.reached and 22 <= lift_dry.steps_used <= 38
+    bounds = (lift_dry.trajectory or {}).get("derivative_bounds") or {}
+    assert bounds.get("acceleration", 0.0) <= 3.05 and bounds.get("jerk", 0.0) <= 40.5
 
     # 2. Thin-object Dropped fuse (exact insert_key key bow opening=0.021 -> 0.000):
     #    Must trigger Dropped within <= 5 steps instead of moving empty air for 170+ steps,

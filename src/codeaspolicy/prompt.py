@@ -605,10 +605,13 @@ class TaskCard:
         )
         return ["- official task description and scoring (verbatim from benchmark):\n" + body]
 
-    def render(self, *, compact: bool = False) -> str:
+    def render(self, *, compact: bool = False, slim: bool = False) -> str:
         """Render full audit detail, or a concise startup view without changing stored data."""
         if self.robot != "libero" or self.eef_pos is None or self.gripper_opening is None:
-            return self._render_generic(compact=compact and self.robot.startswith("robodojo"))
+            return self._render_generic(
+                compact=compact and self.robot.startswith("robodojo"),
+                slim=slim,
+            )
         eef = ", ".join(f"{v:.3f}" for v in self.eef_pos)
         lines = [
             "# Task card",
@@ -648,7 +651,7 @@ class TaskCard:
         lines.extend(render_acceptance(self.acceptance))
         return "\n".join(lines)
 
-    def _render_generic(self, *, compact: bool = False) -> str:
+    def _render_generic(self, *, compact: bool = False, slim: bool = False) -> str:
         """Card of a non-LIBERO robot: identifiers, instruction, facts, images."""
 
         lines = [
@@ -675,7 +678,7 @@ class TaskCard:
                 lines.append(f"- source of {key}: {value}")
         for key, value in self.facts.items():
             if compact and key == "motion capabilities at episode start":
-                lines.extend(self._motion_summary(value))
+                lines.extend(self._motion_summary(value, slim=slim))
                 continue
             if isinstance(value, dict):
                 lines.append(f"- {key}:\n\n```json\n"
@@ -685,7 +688,7 @@ class TaskCard:
         if "native action budget" not in self.facts:
             lines.append(f"- simulator step budget: {self.max_env_steps}")
         if compact:
-            lines.extend(self._startup_summary())
+            lines.extend(self._startup_summary(slim=slim))
         elif self.provenance:
             lines.append("\nTask-card provenance:\n\n```json\n"
                          + json.dumps(self.provenance, indent=2, ensure_ascii=False) + "\n```\n")
@@ -710,14 +713,14 @@ class TaskCard:
         return "\n".join(lines)
 
     @staticmethod
-    def _motion_summary(caps: dict) -> list[str]:
+    def _motion_summary(caps: dict, *, slim: bool = False) -> list[str]:
         def flag(name):
             value = caps.get(name)
             return "yes" if value is True else "no" if value is False else "unknown"
 
         lines = [f"- timed joint commands: {flag('speed_control')}; "
                  f"continuous via trajectory: {flag('continuous_trajectory')}"]
-        if caps.get("motion_intents"):
+        if not slim and caps.get("motion_intents"):
             lines.extend([
                 "- execute_motion(id, ...): supply goals, interaction, allowed directions, "
                 "holding requirements, completion conditions, constraints= and step allocation",
@@ -729,7 +732,7 @@ class TaskCard:
                 "require a new intent; semantic completion still needs observation",
                 "- low-level motion profiles remain available for explicit control requirements",
             ])
-        elif caps.get("speed_control") is True:
+        elif not slim and caps.get("speed_control") is True:
             defaults = caps.get("trajectory_defaults") or {}
             values = ", ".join(f"{name}={defaults.get(name, 'unknown')} {unit}"
                                for name, unit in (("velocity", "rad/s"),
@@ -754,7 +757,7 @@ class TaskCard:
                      f"object collision={flag('object_collision')}")
         return lines
 
-    def _startup_summary(self) -> list[str]:
+    def _startup_summary(self, *, slim: bool = False) -> list[str]:
         source = self.provenance.get("initial_observation") or {}
         identity = source.get("observation_id") or "unavailable"
         native = source.get("native_steps")
@@ -777,8 +780,12 @@ class TaskCard:
             lines.append("- budget source: configured fallback; native limit unavailable")
         if not self.task_language:
             lines.append("- task instruction unavailable; do not infer it from the task identifier")
-        lines.append("- startup snapshot only; use robo.state() and robo.motion_capabilities() "
-                     "for current data. Full source records are saved in card.json.")
+        if slim:
+            lines.append("- startup snapshot only; use robo.state() for current data. "
+                         "Full source records are saved in card.json.")
+        else:
+            lines.append("- startup snapshot only; use robo.state() and robo.motion_capabilities() "
+                         "for current data. Full source records are saved in card.json.")
         return lines
 
 
@@ -948,7 +955,7 @@ def render_prompt(
         user = "# Task card\n(no cell selected; render with a TaskCard for a real run)"
         images: tuple[str, ...] = ()
     else:
-        user = card.render(compact=True)
+        user = card.render(compact=True, slim=(effective_api_profile(api_profile) == "slim"))
         images = tuple(card.images.values())
     return PromptBundle(system=system, user=user, images=images)
 

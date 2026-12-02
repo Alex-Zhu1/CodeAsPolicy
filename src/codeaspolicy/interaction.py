@@ -166,6 +166,11 @@ class InteractionMixin:
                 )
             self._pending_actions.clear()
             self._paused_turn = None
+            # Slim motion always starts from the live scene: re-anchor the action to the
+            # current observation source so an earlier read (e.g. multi-view stereo over
+            # recorded steps) can never make the host reject it as stale.
+            if self._supports_observation_snapshots:
+                self.snapshot()
             return
         if self._pending_actions:
             raise InteractionPause(

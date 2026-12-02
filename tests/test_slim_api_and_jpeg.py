@@ -317,3 +317,50 @@ def test_slim_seals_legacy_methods_clears_unresolved_guard_and_auto_falls_back_t
     assert not next_out.is_error
     assert not next_payload.get("execution_paused")
     assert "Home right: reached" in next_payload["stdout"]
+
+
+def test_resting_fingertip_start_may_rise_but_not_sink():
+    from codeaspolicy.hosts import robodojo_kinematics as kin
+    from codeaspolicy.hosts import robodojo_trajectory as traj
+
+    # Recorded left-arm joints after a grasp at z=0.780 (store_tools_slim_v3b_20261202,
+    # step 0203): fingertips 11 µm under the 0.767 m floor, so every later move was rejected.
+    resting = [0.221308, 1.799006, 1.160871, -0.932776, -8e-06, 0.151786]
+    assert kin.clearance_violations("left", resting) == ["fingertips"]
+    start = {"left": resting, "right": [0.0] * 6}
+    traj.check_joints(start, start=start)  # holding the measured start is allowed
+    lift = kin.best_solution("left", _shifted(kin, resting, dz=0.03), resting).q
+    traj.check_joints({"left": list(lift), "right": [0.0] * 6}, start=start)
+    sink = kin.best_solution("left", _shifted(kin, resting, dz=-0.004), resting).q
+    with pytest.raises(ValueError, match="intersects table"):
+        traj.check_joints({"left": list(sink), "right": [0.0] * 6}, start=start)
+    # Without a measured start there is no tolerance at all.
+    with pytest.raises(ValueError, match="intersects table"):
+        traj.check_joints(start)
+
+
+def _shifted(kin, q, *, dz):
+    pose = kin.fk("left", q).copy()
+    pose[:3, 3] = kin.tcp(pose)
+    pose[2, 3] += dz
+    return pose
+
+
+def test_slim_motion_reanchors_to_current_observation(tmp_path):
+    from codeaspolicy._backend import ToolError
+
+    _env, robo, _ = station(tmp_path)
+    robo.goto("right", (0.20, -0.15, 0.90), pitch=90, yaw=0)
+    older = robo._latest_observation_id
+    robo.goto("right", (0.20, -0.15, 0.88), pitch=90, yaw=0)
+    assert robo._latest_observation_id != older
+    # An earlier read left an older source as "latest" (as multi-view stereo did in v3b):
+    # the host rejects motion bound to it outside the slim profile ...
+    robo._latest_observation_id = older
+    with pytest.raises(ToolError, match="stale observation"):
+        robo.goto("right", (0.20, -0.15, 0.90), pitch=90, yaw=0)
+    # ... while slim motion re-anchors to the live scene before dispatch.
+    robo._api_profile = "slim"
+    robo._latest_observation_id = older
+    move = robo.goto("right", (0.20, -0.15, 0.90), pitch=90, yaw=0)
+    assert move.reached and move.steps_used > 0

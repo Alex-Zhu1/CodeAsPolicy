@@ -3364,7 +3364,12 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
 
         if dry_run:
             p = self._readonly("preview_move_pose", kwargs)
-            p_copy = dict(p, steps_used=int(p.get("planned_steps", 0)), dry_run=True)
+            p_copy = dict(
+                p,
+                reached=bool(p.get("accepted")),
+                steps_used=int(p.get("planned_steps", 0)),
+                dry_run=True,
+            )
             return self._move(arm, target_xyz, p_copy)
 
         m = self._stateful("move_pose", kwargs, lambda p: self._move(arm, target_xyz, p))
@@ -3378,10 +3383,8 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
                 and math.isfinite(m.start_xyz[2])
                 and target_xyz[2] < m.start_xyz[2] - 0.01
             )
-            thresh = 0.010 if empty_down else 0.025
-            if m.stop_reason == "tracking_error" or (
-                math.isfinite(m.dist_to_target_m) and m.dist_to_target_m > thresh
-            ):
+            lag_thresh_mm = 10.0 if empty_down else 15.0
+            if m.blocked or m.stop_reason == "tracking_error" or m.lag_mm > lag_thresh_mm:
                 raise Blocked(repr(m))
         return m
 

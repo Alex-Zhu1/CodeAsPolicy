@@ -122,6 +122,8 @@ def test_slim_api_surface_prunes_ceremony_and_cuts_prompt_size(monkeypatch):
         assert f"robo.{hidden}(" not in slim_ref
     assert "# Execution plan" not in slim_prompt
     assert "request_id" not in slim_prompt
+    assert "action_history" not in slim_prompt
+    assert "observation IDs" not in slim_prompt
     assert "NotExecuted" in slim_ref and "Blocked" in slim_ref and "Dropped" in slim_ref
     assert "gentle=True" in slim_know and "contact=True" in slim_know
 
@@ -214,3 +216,83 @@ def test_slim_goto_gripper_look_to_world_and_slip_early_stop(tmp_path):
     assert "execution_plan" not in payload and "handoff" not in payload and "execution" not in payload
     assert blocks[1]["type"] == "image"
     assert blocks[1]["source"]["media_type"] == "image/jpeg"
+
+
+def test_slim_seals_legacy_methods_clears_unresolved_guard_and_auto_falls_back_to_joint(tmp_path):
+    _env, robo, _ = station(tmp_path)
+    robo._max_env_steps = 900
+
+    # 1. Exact cell_002 near-miss target from live run: _plan replaces goal with the closest
+    #    reachable pose (~20 mm away); line check and endpoint tracking must use that planned
+    #    endpoint (0 mm lag, no false NotExecuted or Blocked), plus path='auto' falls back to
+    #    'joint' whenever trajectory smoothing bends > 3 mm off a Cartesian line!
+    dry_auto = robo.goto("right", (0.08, -0.08, 1.05), pitch=65, yaw=0, dry_run=True)
+    assert dry_auto.reached and dry_auto.planned_path in ("line", "joint")
+    live_auto = robo.goto("right", (0.08, -0.08, 1.05), pitch=65, yaw=0)
+    assert live_auto.steps_used > 0 and live_auto.lag_mm < 2.0 and not live_auto.blocked
+
+    from codeaspolicy.hosts import robodojo_trajectory as traj_mod
+
+    orig_param = traj_mod.parameterize
+
+    def reject_line_once(initial, waypoints, clock, motion=None, *, max_actions=10000, check=None, line_tolerance_m=None):
+        if line_tolerance_m is not None:
+            raise ValueError("smoothed trajectory leaves Cartesian line tolerance")
+        return orig_param(
+            initial, waypoints, clock, motion,
+            max_actions=max_actions, check=check, line_tolerance_m=line_tolerance_m,
+        )
+
+    traj_mod.parameterize = reject_line_once
+    try:
+        with pytest.raises(NotExecuted, match="Cartesian line tolerance"):
+            robo.goto("right", (0.12, -0.15, 0.92), pitch=70, yaw=0, path="line")
+        fallback_move = robo.goto("right", (0.12, -0.15, 0.92), pitch=70, yaw=0, path="auto")
+        assert fallback_move.reached and fallback_move.path == "joint"
+    finally:
+        traj_mod.parameterize = orig_param
+
+    # 2. SlimRobotView hides legacy/private ceremony from dir(robo) and blocks execute_motion/reconcile.
+    kit = ArmToolkit(
+        robo,
+        arm="cells",
+        workspace=tmp_path / "ws_seal",
+        images="on-demand",
+        feedback="pure",
+        api_profile="slim",
+    )
+    dir_out = kit.execute_tool(
+        "python",
+        {"code": "print(sorted(dir(robo)))\nprint('action_history' in globals(), 'plan' in globals())"},
+        trace_context={"transport": "mcp"},
+    )
+    dir_payload = json.loads(dir_out.content_blocks[0]["text"])
+    assert not dir_out.is_error
+    assert "execute_motion" not in dir_payload["stdout"]
+    assert "reconcile" not in dir_payload["stdout"]
+    assert "_action_contract" not in dir_payload["stdout"]
+    assert "False False" in dir_payload["stdout"]
+
+    err_out = kit.execute_tool(
+        "python",
+        {"code": "robo.execute_motion('x')"},
+        trace_context={"transport": "mcp"},
+    )
+    err_payload = json.loads(err_out.content_blocks[0]["text"])
+    assert err_out.is_error
+    assert "slim profile" in err_payload["failure"]["message"]
+    assert "handoff" not in err_payload and "execution" not in err_payload and "action_memory" not in err_payload
+
+    # 3. Simulate an interrupted cell leaving _pending_actions non-empty (cell_008 -> cell_013 bug):
+    #    the next cell's robo.goto(...) must NOT pause demanding reconcile()!
+    robo._pending_actions.add("fake_unresolved_action")
+    robo._paused_turn = 1
+    next_out = kit.execute_tool(
+        "python",
+        {"code": "print(robo.home('right'))"},
+        trace_context={"transport": "mcp"},
+    )
+    next_payload = json.loads(next_out.content_blocks[0]["text"])
+    assert not next_out.is_error
+    assert not next_payload.get("execution_paused")
+    assert "Home right: reached" in next_payload["stdout"]

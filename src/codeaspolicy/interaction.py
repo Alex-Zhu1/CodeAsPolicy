@@ -158,6 +158,15 @@ class InteractionMixin:
             self._execution_journal.check()
         if self._verification_depth:
             raise RuntimeError("Physical actions are not permitted during read-only verification")
+        if getattr(self, "_api_profile", None) == "slim":
+            if self._paused_turn is not None and self._paused_turn == self._code_context.get("turn"):
+                raise InteractionPause(
+                    "This cell was interrupted by an unresolved action; "
+                    "submit remaining work in a new cell"
+                )
+            self._pending_actions.clear()
+            self._paused_turn = None
+            return
         if self._pending_actions:
             raise InteractionPause(
                 "Action outcome is unresolved; call robo.reconcile(action_id) before new motion"

@@ -613,25 +613,48 @@ def move_pose(
             remaining = min(10000, status.get("step_limit", 10000) - status.get("step", 0))
             initial = {a: _joints(state, a) for a in ARMS}
 
-            def check(joints):
-                primitives._check_cancelled()
-                trajectory_tools.check_joints(joints, start=initial)
-                if taken == "line":
-                    # Smoothing may blend joints, but cannot silently turn a requested
-                    # Cartesian line into an unchecked curve.
-                    pose = _pose_of(arm, joints[arm])
-                    begin = _pose_of(arm, initial[arm])
-                    vector = goal[:3, 3] - begin[:3, 3]
-                    fraction = np.clip(np.dot(pose[:3, 3] - begin[:3, 3], vector)
-                                       / max(np.dot(vector, vector), 1e-12), 0, 1)
-                    if np.linalg.norm(pose[:3, 3] - begin[:3, 3] - fraction * vector) > 0.003:
-                        raise ValueError("smoothed trajectory leaves Cartesian line tolerance")
+            def _parameterize_ways(cur_ways, cur_taken):
+                line_end = _pose_of(arm, cur_ways[-1])
 
-            timed, result["trajectory"] = trajectory_tools.parameterize(
-                initial, [{**initial, arm: way} for way in ways], clock, motion,
-                max_actions=remaining, check=check,
-                line_tolerance_m=0.003 if taken == "line" else None,
-            )
+                def check(joints):
+                    primitives._check_cancelled()
+                    trajectory_tools.check_joints(joints, start=initial)
+                    if cur_taken == "line":
+                        # Smoothing may blend joints, but cannot silently turn a requested
+                        # Cartesian line into an unchecked curve.
+                        pose = _pose_of(arm, joints[arm])
+                        begin = _pose_of(arm, initial[arm])
+                        vector = line_end[:3, 3] - begin[:3, 3]
+                        fraction = np.clip(np.dot(pose[:3, 3] - begin[:3, 3], vector)
+                                           / max(np.dot(vector, vector), 1e-12), 0, 1)
+                        if np.linalg.norm(pose[:3, 3] - begin[:3, 3] - fraction * vector) > 0.003:
+                            raise ValueError("smoothed trajectory leaves Cartesian line tolerance")
+
+                return trajectory_tools.parameterize(
+                    initial, [{**initial, arm: way} for way in cur_ways], clock, motion,
+                    max_actions=remaining, check=check,
+                    line_tolerance_m=0.003 if cur_taken == "line" else None,
+                )
+
+            try:
+                timed, result["trajectory"] = _parameterize_ways(ways, taken)
+            except ValueError as line_exc:
+                if (
+                    path == "auto"
+                    and taken == "line"
+                    and "Cartesian line tolerance" in str(line_exc)
+                ):
+                    j_ways, j_taken, j_why, j_note = _plan(arm, q, goal, "joint", start_joints)
+                    if j_why is None:
+                        ways, taken = j_ways, j_taken
+                        result["planned_path"] = taken
+                        if j_note:
+                            note = f"{note}; {j_note}" if note else j_note
+                        timed, result["trajectory"] = _parameterize_ways(ways, taken)
+                    else:
+                        raise
+                else:
+                    raise
         except ValueError as exc:
             if isinstance(exc, trajectory_tools.TrajectoryBudgetError):
                 result["trajectory"] = exc.trajectory
@@ -682,6 +705,7 @@ def move_pose(
     descent = float(xyz[2]) < float(start[2]) - 0.01
     drop_streak = 0
     tracker = ProgressTracker()
+    planned_endpoint = _pose_of(arm, ways[-1])
     commands = timed if timed is not None else [dict(joints={arm: way}) for way in ways]
     for index, command in enumerate(commands):
         endpoint = index == len(commands) - 1
@@ -711,7 +735,7 @@ def move_pose(
                     drop_streak = 0
             decision = tracker.assess(
                 before, {arm: _pose_of(arm, actual_q[arm])},
-                {arm: goal if endpoint else _pose_of(arm, command["joints"][arm])}, limits,
+                {arm: planned_endpoint if endpoint else _pose_of(arm, command["joints"][arm])}, limits,
                 can_correct=(timed is None or endpoint) and not contact,
                 spare_steps=(status.get("step_limit", 10000) - status.get("step", 0)
                              - (len(commands) - index - 1)),

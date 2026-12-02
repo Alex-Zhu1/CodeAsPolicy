@@ -464,6 +464,36 @@ def _blocked_message(names: list[str], what: str) -> str:
     )
 
 
+class SlimRobotView:
+    """Policy-facing proxy exposing only the orthogonal SLIM_VISIBLE_METHODS."""
+
+    def __init__(self, robo: Any) -> None:
+        object.__setattr__(self, "_robo", robo)
+        visible = set(getattr(type(robo), "SLIM_VISIBLE_METHODS", ()))
+        hidden = set(getattr(robo, "_hidden", ())) | set(getattr(robo, "ABSENT_MEMBERS", ()))
+        allowed = (visible - hidden) | {"ARMS", "CAMERAS"}
+        object.__setattr__(self, "_allowed", frozenset(allowed))
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_") or name not in self._allowed:
+            cls_name = type(self._robo).__name__
+            public = ", ".join(sorted(n for n in self._allowed if n.islower()))
+            raise AttributeError(
+                f"'{cls_name}' has no attribute {name!r} in slim profile "
+                f"(available methods: {public})"
+            )
+        return getattr(self._robo, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("robo is read-only")
+
+    def __dir__(self) -> list[str]:
+        return sorted(self._allowed)
+
+    def __repr__(self) -> str:
+        return f"<{type(self._robo).__name__} slim>"
+
+
 class ArmToolkit:
     """MCP-servable tool surface around one robot (a :class:`RobotBase`)."""
 
@@ -535,6 +565,12 @@ class ArmToolkit:
         self._lock = threading.RLock()
         self._displayed: list[Any] = []
         robo._display_callback = self._display
+        robo._api_profile = self.api_profile
+        self._policy_robo: Any = (
+            SlimRobotView(robo)
+            if self.api_profile == "slim" and getattr(type(robo), "SLIM_VISIBLE_METHODS", None)
+            else robo
+        )
         #: Audit flags of every cell / program that raised any (host-side only).
         self.sandbox_flags: list[dict[str, Any]] = []
         self._last_flags: list[str] = []
@@ -545,19 +581,22 @@ class ArmToolkit:
         self._globals: dict[str, Any] = {
             "__name__": "__policy__",
             "__builtins__": self._builtins,
-            "robo": robo,
+            "robo": self._policy_robo,
             "math": math,
             "time": time,
             "display": self._display,
             "log": print,
-            "strategy": strategies,
-            "monitor": monitor_module,
-            "plan": self._plan,
-            "action_history": self._action_history,
-            "once": self._once,
-            "resume_state": self.resume_state,
             **slim_exceptions,
         }
+        if self.api_profile != "slim":
+            self._globals.update(
+                strategy=strategies,
+                monitor=monitor_module,
+                plan=self._plan,
+                action_history=self._action_history,
+                once=self._once,
+                resume_state=self.resume_state,
+            )
         if supervisor is not None:
             self._globals["watch"] = supervisor.watch
             self._globals["verify"] = functools.partial(supervisor.verify, robo)
@@ -823,6 +862,12 @@ class ArmToolkit:
         }
         if self.stuck_recovery is not None:
             finish["description"] = self.stuck_recovery.prompt()
+        history_sentence = (
+            ""
+            if self.api_profile == "slim"
+            else "The read-only `action_history(...)` helper exposes prior motion "
+            "and outcomes across calls. "
+        )
         if self.arm == "cells":
             main = {
                 "name": "python",
@@ -830,11 +875,16 @@ class ArmToolkit:
                     "Execute Python code in a persistent session where `robo` "
                     "(the robot), `np`, `math` and `time` are defined. "
                     "Variables, functions and imports persist between calls. "
-                    "The read-only `action_history(...)` helper exposes prior motion "
-                    "and outcomes across calls. "
-                    "Returns stdout, stderr, the exception if any, the value of a "
-                    "trailing expression, the robot state, and the current camera "
-                    "images whenever the robot moved."
+                    + history_sentence
+                    + (
+                        "Returns stdout, stderr, the exception if any, the value of a "
+                        "trailing expression, and any images attached with `robo.look(...)` "
+                        "or `display(...)`."
+                        if self.api_profile == "slim"
+                        else "Returns stdout, stderr, the exception if any, the value of a "
+                        "trailing expression, the robot state, and the current camera "
+                        "images whenever the robot moved."
+                    )
                 ),
                 "input_schema": {
                     "type": "object",
@@ -848,15 +898,21 @@ class ArmToolkit:
                 if self.max_programs
                 else ""
             )
+            prog_history = (
+                ""
+                if self.api_profile == "slim"
+                else "The read-only `action_history(...)` helper is available inside "
+                "the program for prior motion history. "
+            )
             main = {
                 "name": "run_program",
                 "description": (
                     "Run a complete Python program that defines `run(robo)`: pass "
                     "the full source as `code`, or `path` of a .py file you wrote "
                     "in the workspace. Each program starts from a fresh namespace "
-                    "(workspace files persist and can be imported). The "
-                    "The read-only `action_history(...)` helper is available inside "
-                    "the program for prior motion history. Returns "
+                    "(workspace files persist and can be imported). "
+                    + prog_history
+                    + "Returns "
                     "stdout, stderr, the exception if any, the ledger of primitive "
                     "calls, the robot state and the current camera images." + budget
                 ),
@@ -959,12 +1015,7 @@ class ArmToolkit:
                     or (result.result.get("supervision") or {}).get("paused")
                     or result.result.get("status") == "stuck_confirmed"):
                 self._require_review(context, key)
-            if not (
-                self.api_profile == "slim"
-                and self.feedback == "pure"
-                and not result.is_error
-                and not result.result.get("execution_paused")
-            ):
+            if not (self.api_profile == "slim" and self.feedback == "pure"):
                 result.result["execution"] = self._execution_feedback(key)
             if self._operation_feedback is not None:
                 result.result["operation"] = self._operation_feedback
@@ -1345,12 +1396,7 @@ class ArmToolkit:
         motions = [r for r in records if r.stateful]
         step = self.robo._backend.env_steps()
         images = output.result.pop("_image_evidence", [])
-        if (
-            self.api_profile == "slim"
-            and self.feedback == "pure"
-            and not output.is_error
-            and not output.result.get("execution_paused")
-        ):
+        if self.api_profile == "slim" and self.feedback == "pure":
             if motions:
                 output.result["steps_used"] = sum(r.env_steps or 0 for r in motions)
             max_steps = getattr(self.robo, "_max_env_steps", None)
@@ -1457,6 +1503,9 @@ class ArmToolkit:
         ).hexdigest()
         count = self._failure_counts.get(fingerprint, 0) + 1
         self._failure_counts[fingerprint] = count
+        if self.api_profile == "slim":
+            self.robo._pending_actions.clear()
+            self.robo._paused_turn = None
         next_action = "inspect_and_replan" if motions else "repair_code"
         if count >= 3:
             next_action = "change_approach_or_finish"
@@ -1466,6 +1515,23 @@ class ArmToolkit:
             next_action = "observe_and_reconcile"
         extra["failure"] = failure
         steps_after = self.robo._backend.env_steps()
+        if self.api_profile == "slim" and self.feedback == "pure":
+            try:
+                state_line = repr(self.robo.state())
+            except Exception:  # noqa: BLE001
+                state_line = None
+            extra["recovery"] = {
+                "next_action": next_action,
+                "calls_left": calls_left,
+                "stop_reason": stopped,
+                "same_failure_count": count,
+                "env_steps": (
+                    steps_after - before[1]
+                    if steps_after is not None and before[1] is not None else None
+                ),
+                "state": state_line,
+            }
+            return self._feedback(before, extra)
         extra["recovery"] = {
             "next_action": next_action,
             "retry_allowed": bool(retry_allowed),
@@ -1650,9 +1716,13 @@ class ArmToolkit:
             )
         self._cell_index += 1
         self._save_execution_state()  # reserve budget before generated Python can execute
-        self._globals["plan"] = self._plan
-        self._globals.update(action_history=self._action_history, once=self._once,
-                             resume_state=self.resume_state)
+        if self.api_profile == "slim":
+            self.robo._pending_actions.clear()
+            self.robo._paused_turn = None
+        else:
+            self._globals["plan"] = self._plan
+            self._globals.update(action_history=self._action_history, once=self._once,
+                                 resume_state=self.resume_state)
         self.robo._coordination_feedback = None
         self.robo._last_action_contract_pause = None
         self.robo._supervision_pause = None
@@ -1803,15 +1873,23 @@ class ArmToolkit:
         try:
             with (ExecutionBudget(self.execution_limits, self.workspace, self.robo) as budget,
                   contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr)):
-                policy = load_policy(target, builtins=self._builtins,
-                                     bindings={"strategy": strategies, "monitor": monitor_module,
-                                               "plan": self._plan,
-                                               "action_history": self._action_history,
-                                               "once": self._once, "resume_state": self.resume_state})
+                bindings = (
+                    {}
+                    if self.api_profile == "slim"
+                    else {
+                        "strategy": strategies,
+                        "monitor": monitor_module,
+                        "plan": self._plan,
+                        "action_history": self._action_history,
+                        "once": self._once,
+                        "resume_state": self.resume_state,
+                    }
+                )
+                policy = load_policy(target, builtins=self._builtins, bindings=bindings)
                 stage = "execution"
                 timeout = (max(0.001, self.robo._episode_deadline - time.time())
                            if self.robo._episode_deadline is not None else None)
-                outcome = run_policy(policy, self.robo, timeout_s=timeout)
+                outcome = run_policy(policy, self._policy_robo, timeout_s=timeout)
                 if outcome.status != "timeout":
                     budget.check()
         except PolicyLoadError as exc:
@@ -2196,6 +2274,7 @@ def arm_contract(
         feedback=feedback,
         budget_mode=budget_mode,
         robot=robot,
+        api_profile=api_profile,
     )
     if api_profile == "slim":
         text = text.rstrip() + "\n\n" + RECOVERY_NOTE_SLIM
@@ -2264,13 +2343,21 @@ def _arm_contract(
     feedback: str = "rich",
     budget_mode: str = "wall",
     robot: dict[str, str] | None = None,
+    api_profile: str = "intent",
 ) -> str:
     words = dict(LIBERO_ROBOT, **(robot or {}))
     image_note = IMAGE_NOTES[images].format(
         show_examples=words["show_examples"],
         in_code_checks=words["in_code_checks"],
     )
-    feedback_note = FEEDBACK_NOTES[arm][feedback]
+    if api_profile == "slim" and feedback == "pure":
+        feedback_note = (
+            "The tool returns stdout, stderr, the exception if any, the value of "
+            "a trailing expression, and `steps_left`. Print concise return values "
+            "(for example `print(robo.goto(...))` or `print(robo.state())`)."
+        )
+    else:
+        feedback_note = FEEDBACK_NOTES[arm][feedback]
     ending_notes = ENDING_NOTES if words["scoring"] == "live" else ENDING_NOTES_FINAL
     ending_note = ending_notes[budget_mode].format(
         budget_s=budget_s,
@@ -2279,7 +2366,7 @@ def _arm_contract(
     )
     scoring_head, scoring_tail = SCORING_NOTES[words["scoring"]][arm]
     if arm == "cells":
-        return CELLS_CONTRACT.format(
+        out = CELLS_CONTRACT.format(
             budget_s=budget_s,
             max_env_steps=max_env_steps,
             image_note=image_note,
@@ -2289,6 +2376,14 @@ def _arm_contract(
             scoring_tail=scoring_tail,
             **words,
         )
+        if api_profile == "slim":
+            out = out.replace(
+                " The read-only\n"
+                "`action_history(limit=10, stateful_only=True, since_plan=False)` helper is\n"
+                "also available for inspecting prior motion and its outcome.",
+                "",
+            )
+        return out
     if max_programs == 1:
         budget = (
             "You may call it EXACTLY ONCE: there is no second attempt and no "
@@ -2299,7 +2394,7 @@ def _arm_contract(
         budget = f"You may call it at most {max_programs} times; use the feedback between calls."
     else:
         budget = "You may call it as many times as the budget allows."
-    return PROGRAM_CONTRACT.format(
+    out = PROGRAM_CONTRACT.format(
         budget_s=budget_s,
         max_env_steps=max_env_steps,
         program_budget=budget,
@@ -2310,6 +2405,13 @@ def _arm_contract(
         scoring_tail=scoring_tail,
         **words,
     )
+    if api_profile == "slim":
+        out = out.replace(
+            " The read-only `action_history(...)` helper is available inside the\n"
+            "program for inspecting earlier motion without replaying it.",
+            "",
+        )
+    return out
 
 
 __all__ = [

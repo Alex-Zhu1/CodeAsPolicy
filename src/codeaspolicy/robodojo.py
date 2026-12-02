@@ -3357,6 +3357,8 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
             kwargs["contact"] = True
         if gentle:
             kwargs["gentle"] = True
+        if not gentle and not contact and g_cmd != 1:
+            kwargs["empty_transit"] = True
         for name, value in (("pitch", pitch), ("yaw", yaw), ("roll", roll)):
             angle = _angle(value, name)
             if angle is not None:

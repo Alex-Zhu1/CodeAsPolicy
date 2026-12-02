@@ -296,3 +296,48 @@ def test_slim_seals_legacy_methods_clears_unresolved_guard_and_auto_falls_back_t
     assert not next_out.is_error
     assert not next_payload.get("execution_paused")
     assert "Home right: reached" in next_payload["stdout"]
+
+
+def test_empty_hand_transit_speeds_up_only_verified_empty_moves(tmp_path):
+    env, robo, _ = station(tmp_path)
+    robo._max_env_steps = 900
+
+    # 1. Verified empty hand (open >= 0.40, not squeezing): exact v2rep Move 1 (118 -> ~40 steps).
+    env.grips["right"] = 1.0
+    m1_empty = robo.goto("right", (0.07, -0.12, 1.03), pitch=70, yaw=0, dry_run=True)
+    assert m1_empty.reached and m1_empty.steps_used <= 45
+
+    # Safety guard A: gentle=True keeps the exact slow carry profile (much slower than empty transit).
+    m1_gentle = robo.goto("right", (0.07, -0.12, 1.03), pitch=70, yaw=0, gentle=True, dry_run=True)
+    assert m1_gentle.reached and m1_gentle.steps_used >= 140
+
+    # Safety guard B: contact=True stays conservative (v2 default ~118 steps).
+    m1_contact = robo.goto("right", (0.07, -0.12, 1.03), pitch=70, yaw=0, contact=True, dry_run=True)
+    assert m1_contact.reached and m1_contact.steps_used >= 100
+
+    # Safety guard C: ambiguous/narrow opening (< 0.40) stays conservative (~118 steps).
+    env.grips["right"] = 0.30
+    m1_narrow = robo.goto("right", (0.07, -0.12, 1.03), pitch=70, yaw=0, dry_run=True)
+    assert m1_narrow.reached and m1_narrow.steps_used >= 100
+
+    # Safety guard D: squeezing (holding thick or thin <3.5mm item) stays conservative even if gentle=False.
+    env.grips["right"] = 0.50
+    robo.gripper("right", "close")
+    env.grips["right"] = 0.50
+    m1_holding = robo.goto("right", (0.07, -0.12, 1.03), pitch=70, yaw=0, dry_run=True)
+    assert m1_holding.reached and m1_holding.steps_used >= 100
+
+    # 2. High-altitude long empty transit (exact v2rep Move 2: 124 -> ~29 steps via non-dipping joint swing);
+    #    explicit path='line' still stays on 'line'; low descent stays on 'line'.
+    robo.gripper("right", "open")
+    env.grips["right"] = 1.0
+    robo.goto("right", (0.025, -0.065, 1.03), pitch=60, yaw=0)
+    m2_auto = robo.goto("right", (0.242, -0.055, 0.840), pitch=60, yaw=0, dry_run=True)
+    assert m2_auto.reached and m2_auto.planned_path == "joint" and m2_auto.steps_used <= 35
+    m2_line = robo.goto("right", (0.242, -0.055, 0.840), pitch=60, yaw=0, path="line", dry_run=True)
+    assert m2_line.reached and m2_line.planned_path == "line"
+    # Execute live Move 2 and verify low empty descent (0.840 -> 0.786) stays strictly 'line'.
+    m2_live = robo.goto("right", (0.242, -0.055, 0.840), pitch=60, yaw=0)
+    assert m2_live.reached and m2_live.path == "joint" and m2_live.steps_used <= 35
+    low_desc = robo.goto("right", (0.242, -0.055, 0.786), pitch=60, yaw=0, dry_run=True)
+    assert low_desc.reached and low_desc.planned_path == "line"

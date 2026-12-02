@@ -390,6 +390,15 @@ def _joint_path_clear(arm: str, q0: Sequence[float], q1: Sequence[float]) -> boo
     )
 
 
+def _joint_swing_stays_high(arm: str, q0: Sequence[float], q1: Sequence[float], min_z: float) -> bool:
+    """True when a joint-space swing keeps the TCP at or above ``min_z`` throughout."""
+    a, b = np.asarray(q0, float), np.asarray(q1, float)
+    return all(
+        float(kin.tcp(kin.fk(arm, a + (b - a) * t))[2]) >= min_z
+        for t in np.linspace(0.0, 1.0, 11)[1:-1]
+    )
+
+
 def _pose_of(arm: str, q: Sequence[float]) -> np.ndarray:
     """The grasp-point pose (rotation of link6, position of the grasp point) of joints ``q``."""
 
@@ -500,6 +509,7 @@ def move_pose(
     opening: float | None = None,
     contact: bool = False,
     gentle: bool = False,
+    empty_transit: bool = False,
     preview: bool = False,
 ) -> dict[str, Any]:
     """Move one arm's grasp point to ``xyz`` and an orientation: the tool behind ``move_to`` / ``goto``.
@@ -535,23 +545,59 @@ def move_pose(
         if not (math.isfinite(op_val) and 0.0 <= op_val <= 1.0):
             return {"error": "opening must be between 0 and 1"}
         grip = op_val
-    if gentle and motion is None:
-        motion = {"velocity": 0.55, "acceleration": 3.0, "jerk": 40.0}
     state = _obs(primitives)["state"]
     q = _joints(state, arm)
     start = _tcp(arm, q)
+    initial_open = _opening(state, arm)
+    last_cmd = (getattr(primitives, "_grip_commands", None) or {}).get(arm)
+    squeezing = (grip is not None and grip <= 0.05) or (
+        grip is None and last_cmd is not None and last_cmd <= 0.05
+    )
+    # Accelerate ONLY verified empty-hand free-space moves (wide-open jaws, not squeezing,
+    # not gentle, not contact). Held, thin-part, gentle, and contact moves keep the exact
+    # conservative profiles unchanged so grasp/carry stability is unaffected.
+    verified_empty = bool(
+        empty_transit
+        and motion is None
+        and not gentle
+        and not contact
+        and not squeezing
+        and initial_open >= 0.40
+    )
+    if gentle and motion is None:
+        motion = {"velocity": 0.55, "acceleration": 3.0, "jerk": 40.0}
+    elif verified_empty:
+        motion = {"velocity": 3.0, "acceleration": 18.0, "jerk": 180.0, "phase": "transit"}
     target, want = _target(arm, q, xyz, pitch, yaw, roll)
     flipped, _ = _target(arm, q, xyz, want[0], want[1], want[2] + 180.0)
     # The fingers are interchangeable only while they hold nothing: with an object in the hand
     # the half-turned pose turns the object (172 of 3373 moves made holding something arrived
     # turned 180 degrees: pours tipped the wrong way, a laptop stood up upside down).
-    empty = _opening(state, arm) >= OPEN_FOR_HALF_TURN and grip != 0.0
+    empty = initial_open >= OPEN_FOR_HALF_TURN and grip != 0.0
     # A position-only target keeps the current orientation, including after release.
     may_flip = empty and any(angle is not None for angle in (pitch, yaw, roll))
+    # For long high-altitude empty transit (both ends >= 7 cm above table, >= 12 cm travel),
+    # prefer a single-segment joint swing when it never dips below the endpoints, avoiding
+    # 15+ Cartesian IK knots that choke the C2 jerk limit on free-space moves.
+    high_empty_swing = bool(
+        verified_empty
+        and path == "auto"
+        and start[2] >= 0.835
+        and xyz[2] >= 0.835
+        and float(np.linalg.norm(np.asarray(xyz) - np.asarray(start))) >= 0.12
+    )
     options = []
     first_why: str | None = None
     for t in (target, flipped) if may_flip else (target,):
-        ways, taken, why, note = _plan(arm, q, t, path, start_joints)
+        ways, taken, why, note = None, None, None, None
+        if high_empty_swing:
+            j_ways, j_taken, j_why, j_note = _plan(arm, q, t, "joint", start_joints)
+            if j_why is None and _joint_swing_stays_high(
+                arm, q, j_ways[-1], min(start[2], xyz[2]) - 0.010
+            ):
+                ways, taken, why, note = j_ways, j_taken, j_why, j_note
+        if ways is None:
+            ways, taken, why, note = _plan(arm, q, t, path, start_joints)
         if why is None:
             travel = float(np.sum(np.abs(np.asarray(ways[-1]) - np.asarray(q))))
             # an exact solution beats a near miss
@@ -694,11 +740,6 @@ def move_pose(
     status = status_getter() if callable(status_getter) else {}
     tracking_failed = False
     dropped = False
-    initial_open = _opening(state, arm)
-    last_cmd = (getattr(primitives, "_grip_commands", None) or {}).get(arm)
-    squeezing = (grip is not None and grip <= 0.05) or (
-        grip is None and last_cmd is not None and last_cmd <= 0.05
-    )
     carrying_solid = bool(
         not contact and squeezing and HOLD_COLLAPSE_FROM_OPENING <= initial_open < 0.85
     )

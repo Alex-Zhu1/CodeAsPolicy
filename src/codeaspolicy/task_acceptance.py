@@ -137,21 +137,9 @@ def acceptance_sha256(value: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def render_acceptance(value: dict, *, slim: bool = False) -> list[str]:
-    """Keep requirements and their source visible even in compact policy prompts.
-
-    ``slim=True`` lists only supplied requirements (nothing when none were supplied):
-    the generic acceptance guidance refers to planner notes the Slim profile does not
-    expose, and the scoring contract already states how the final scene is judged.
-    """
+def render_acceptance(value: dict) -> list[str]:
+    """Keep requirements and their source visible even in compact policy prompts."""
     contract = normalize_acceptance(value)
-    if slim:
-        if not contract["requirements"]:
-            return []
-        return ["\nTask acceptance (public requirements):"] + [
-            f"- [{requirement['id']}; {requirement['kind']}] {requirement['condition']}"
-            for requirement in contract["requirements"]
-        ]
     lines = [
         "\nTask acceptance:",
         f"- verdict authority: {contract['verdict_authority']}; "

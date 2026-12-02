@@ -158,7 +158,7 @@ class State:
 
 @dataclass(frozen=True)
 class Move:
-    """Outcome of an arm motion call (motion status, not task success).
+    """Outcome of ``goto`` / ``move_to`` (motion status, not task success).
 
     reached: within 0.01 m / 5 deg without tracking interruption or drop.
     status: completed | rejected (0 steps) | partial | planned (dry_run).
@@ -272,7 +272,7 @@ class Wait:
 
 @dataclass(frozen=True)
 class Gripper:
-    """Outcome of a gripper command.
+    """Outcome of ``gripper`` / ``set_gripper``.
 
     opening: 1.0 open, 0.0 closed. holding: opening > 0.01 after close (verify visually).
     width_m: estimated held width (m) after close, else None. ``arms`` holds per-arm dicts.
@@ -1156,18 +1156,6 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         Blocked,
         Dropped,
     )
-    #: Optional parameters left out of the Slim API reference (still accepted at runtime):
-    #: recorded-step selectors, observation identities and tuning knobs with safe defaults.
-    SLIM_HIDDEN_PARAMS: ClassVar[dict[str, tuple[str, ...]]] = {
-        "state": ("step",),
-        "image": ("resolution", "step"),
-        "look": ("step_px",),
-        "to_world": ("observation_id",),
-        "to_pixel": ("observation_id",),
-        "stereo_elevation": ("method", "exclude_robot"),
-        "match_cavities": ("ambiguity_margin",),
-        "wait": ("min_steps", "still_steps", "pixel_tol", "roi", "camera", "reserve_steps"),
-    }
     SLIM_DOC_OVERRIDES: ClassVar[dict[str, str]] = {
         "state": "Current state of both arms (`left`/`right` TCP [x,y,z], `pitch`/`yaw`/`roll` deg, `gripper` 0..1).",
         "image": "Current RGB `uint8` array `(480, 640, 3)`; pixels are `(row, col)`.",
@@ -1376,7 +1364,7 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         Pixels are ``(row, col)`` (row 0 top, col 0 left).
         Pair ``step`` with ``observation_id`` in ``segment`` / ``back_project``.
         """
-        return super().image(_resolve_camera(camera, self.CAMERAS), resolution=resolution, step=step)
+        return super().image(camera, resolution=resolution, step=step)
 
     def world_map(
         self, camera: str = "cam_head", *, resolution: str = "high", step: int = -1
@@ -1468,8 +1456,8 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         marks: Sequence[Any] = (),
         tile: bool = False,
         step_px: int = 25,
-    ) -> None:
-        """Capture and attach current camera view(s) for you to see (0 steps; returns nothing — use ``image`` for arrays).
+    ) -> Any:
+        """Capture and attach current camera view(s) immediately (0 steps).
 
         ``cams``: ``'cam_head'``, ``'cam_left_wrist'``, ``'cam_right_wrist'``, ``'all'``, or a list.
         ``grid=True`` draws ``(row, col)`` rulers; ``crop=(r0, c0, r1, c1)`` + ``zoom`` enlarges a region;
@@ -1576,7 +1564,7 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
             else:
                 for cam, _ in rendered:
                     self.show(cam)
-            return None
+            return tiled
 
         cb = getattr(self, "_display_callback", None)
         if callable(cb):
@@ -1585,7 +1573,7 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         else:
             for cam, _ in rendered:
                 self.show(cam)
-        return None
+        return rendered[0][1] if len(rendered) == 1 else tuple(im for _, im in rendered)
 
     def to_world(
         self,

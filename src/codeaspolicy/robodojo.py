@@ -786,7 +786,7 @@ class ObjectPose(PerceptionResult):
     provenance: dict[str, Any] | None = field(default=None, kw_only=True)
 
 
-STATEFUL_TOOLS = frozenset({"move_pose", "grip", "home", "wait", "pi0_pick", "motion_execute",
+STATEFUL_TOOLS = frozenset({"move_pose", "move_pose_both", "grip", "home", "wait", "pi0_pick", "motion_execute",
                             "try_grasp", "intent_execute", "grasp_step", "operation_resume",
                             "nudge", "visual_align_and_insert", "visual_servo", "align_feature",
                             "delta_grasp"})
@@ -1128,13 +1128,14 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         "operation_status",
         "resume_operation",
         "goto",
+        "both",
         "gripper",
         "look",
         "to_world",
         "to_pixel",
         "camera",
     })
-    #: Orthogonal Slim API surface (~13 methods; all other methods remain callable at runtime).
+    #: Orthogonal Slim API surface (~14 methods; all other methods remain callable at runtime).
     SLIM_VISIBLE_METHODS: ClassVar[frozenset[str]] = frozenset({
         "task",
         "state",
@@ -1147,6 +1148,7 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         "match_cavities",
         "locate",
         "goto",
+        "both",
         "gripper",
         "home",
         "wait",
@@ -1157,8 +1159,11 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         Dropped,
     )
     SLIM_DOC_OVERRIDES: ClassVar[dict[str, str]] = {
+        "task": "Authoritative task instruction for this layout.",
         "state": "Current state of both arms (`left`/`right` TCP [x,y,z], `pitch`/`yaw`/`roll` deg, `gripper` 0..1).",
         "image": "Current RGB `uint8` array `(480, 640, 3)`; pixels are `(row, col)`.",
+        "look": "Capture/attach view(s) in 0 steps (`'cam_head'|'cam_left_wrist'|'cam_right_wrist'|'all'|list`); `grid=True`, `crop=(r0,c0,r1,c1)`, `zoom`, `marks=[(r,c,'t')|('world',xyz,'t')]`, `tile=True`.",
+        "both": "Move both arms on one clock (`max(left, right)` steps, inter-arm clearance checked); each arg is `None` or a `goto`-kwargs dict (or `{'grip': ...}`). `dry_run=True` checks in 0 steps; raises `NotExecuted`/`Blocked`/`Dropped`.",
         "home": "Lift clear if low and return `'left'`, `'right'`, or `'both'` to start pose (`open_gripper=True` opens first).",
         "wait": "Hold pose for `steps` native actions (`until_scene_still=True` stops once still).",
         "stereo_elevation": "0-step height map `z(x, y)` over `(x_min, x_max, y_min, y_max)` from >=2 `robo.state()` views.",
@@ -3258,9 +3263,13 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
 
         return self._stateful("grip", kwargs, build)
 
-    def goto(
+    _BOTH_SPEC_KEYS: ClassVar[frozenset[str]] = frozenset(
+        {"xyz", "by", "pitch", "yaw", "roll", "grip", "path", "contact", "gentle"}
+    )
+
+    def _prepare_goto_kwargs(
         self,
-        arm: str = "right",
+        arm: str,
         xyz: Any = None,
         *,
         by: Sequence[float] | None = None,
@@ -3269,29 +3278,30 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
         roll: float | None = None,
         grip: Any = None,
         path: str = "auto",
-        dry_run: bool = False,
         contact: bool = False,
         gentle: bool = False,
-    ) -> Move:
-        """Move ``arm`` (``'left'`` or ``'right'``) finger-pad centre to ``xyz`` and/or relative ``by=(dx, dy, dz)``.
-
-        - ``pitch`` / ``yaw`` / ``roll`` (deg): omitted angles keep current pose (``pitch=90`` down: ``yaw=0`` closes along ``x``, ``90`` along ``y``).
-        - ``grip``: ``'open'``, ``'close'``, ``None`` (keep), or ``0.0..1.0`` (release held items via ``gripper(arm, 'open')`` after arriving).
-        - ``path``: ``'auto'`` | ``'line'`` | ``'swing'``; ``dry_run=True``: 0-step reach check; ``contact=True``: press/seat/push (no ``Blocked``/``Dropped``); ``gentle=True``: slow carry/rotation.
-        Raises ``NotExecuted`` (0 steps + alternatives), ``Blocked``, or ``Dropped``.
-        """
+        state: State | None = None,
+    ) -> tuple[dict[str, Any], tuple[float, float, float], bool]:
         if not isinstance(arm, str) or arm not in self.ARMS:
             raise ValueError(
                 f"arm must be 'left' or 'right' (first argument to goto), got {arm!r}"
             )
-        if type(dry_run) is not bool or type(contact) is not bool or type(gentle) is not bool:
-            raise ValueError("dry_run, contact and gentle must be bool")
+        if type(contact) is not bool or type(gentle) is not bool:
+            raise ValueError("contact and gentle must be bool")
         mapped_path = "joint" if path == "swing" else path
         if mapped_path not in ("auto", "line", "joint"):
             raise ValueError(f"path must be 'auto', 'line' or 'swing', got {path!r}")
 
+        grip_only = (
+            xyz is None
+            and by is None
+            and pitch is None
+            and yaw is None
+            and roll is None
+            and grip is not None
+        )
         if xyz is None:
-            cur = self.state().arm(arm)
+            cur = (state or self.state()).arm(arm)
             base_xyz = cur.tcp_pos
         elif isinstance(xyz, Pose):
             base_xyz = xyz.xyz
@@ -3351,6 +3361,8 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
             "gripper": g_cmd,
             "path": mapped_path,
         }
+        if grip_only:
+            kwargs["grip_only"] = True
         if g_open is not None:
             kwargs["opening"] = g_open
         if contact:
@@ -3364,6 +3376,45 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
             angle = _angle(value, name)
             if angle is not None:
                 kwargs[name] = angle
+        return kwargs, target_xyz, grip_is_open
+
+    def goto(
+        self,
+        arm: str = "right",
+        xyz: Any = None,
+        *,
+        by: Sequence[float] | None = None,
+        pitch: float | None = None,
+        yaw: float | None = None,
+        roll: float | None = None,
+        grip: Any = None,
+        path: str = "auto",
+        dry_run: bool = False,
+        contact: bool = False,
+        gentle: bool = False,
+    ) -> Move:
+        """Move ``arm`` (``'left'`` or ``'right'``) finger-pad centre to ``xyz`` and/or relative ``by=(dx, dy, dz)``.
+
+        - ``pitch`` / ``yaw`` / ``roll`` (deg): omitted angles keep current pose (``pitch=90`` down: ``yaw=0`` closes along ``x``, ``90`` along ``y``).
+        - ``grip``: ``'open'``, ``'close'``, ``None`` (keep), or ``0.0..1.0`` (release held items via ``gripper(arm, 'open')`` after arriving).
+        - ``path``: ``'auto'`` | ``'line'`` | ``'swing'``; ``dry_run=True``: 0-step reach check; ``contact=True``: press/seat/push (no ``Blocked``/``Dropped``); ``gentle=True``: slow carry/rotation.
+        Raises ``NotExecuted`` (0 steps + alternatives), ``Blocked``, or ``Dropped``.
+        """
+        if type(dry_run) is not bool:
+            raise ValueError("dry_run must be bool")
+        kwargs, target_xyz, grip_is_open = self._prepare_goto_kwargs(
+            arm,
+            xyz,
+            by=by,
+            pitch=pitch,
+            yaw=yaw,
+            roll=roll,
+            grip=grip,
+            path=path,
+            contact=contact,
+            gentle=gentle,
+        )
+        kwargs.pop("grip_only", None)
 
         if dry_run:
             p = self._readonly("preview_move_pose", kwargs)
@@ -3390,6 +3441,138 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
             if m.blocked or m.stop_reason == "tracking_error" or m.lag_mm > lag_thresh_mm:
                 raise Blocked(repr(m))
         return m
+
+    def both(
+        self,
+        left: Any = None,
+        right: Any = None,
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, Move]:
+        """Move both arms together on one native clock (costs ``max(left, right)`` steps, checked for inter-arm clearance).
+
+        Each of ``left`` / ``right`` is ``None`` (hold) or a dict of ``goto`` kwargs (``xyz``, ``by``, ``pitch``, ``yaw``, ``roll``, ``grip``, ``path``, ``contact``, ``gentle``), or ``{'grip': ...}`` alone.
+        ``dry_run=True`` validates both paths in 0 steps. Returns ``{'left': Move, 'right': Move}``; raises ``NotExecuted``, ``Blocked``, or ``Dropped``.
+        """
+        if type(dry_run) is not bool:
+            raise ValueError("dry_run must be bool")
+        if left is None and right is None:
+            raise ValueError("both() requires at least one of left or right")
+
+        raw_specs = {"left": left, "right": right}
+        requested = [a for a in self.ARMS if raw_specs[a] is not None]
+        cur_state = self.state()
+        host_payload: dict[str, Any] = {}
+        targets: dict[str, tuple[float, float, float]] = {}
+        grip_open: dict[str, bool] = {}
+        contacts: dict[str, bool] = {}
+
+        for arm in self.ARMS:
+            raw = raw_specs[arm]
+            if raw is None:
+                host_payload[arm] = None
+                targets[arm] = cur_state.arm(arm).tcp_pos
+                grip_open[arm] = False
+                contacts[arm] = False
+                continue
+            if isinstance(raw, Pose) or (
+                isinstance(raw, (tuple, list)) and len(raw) == 3
+            ):
+                spec_map: dict[str, Any] = {"xyz": raw}
+            elif isinstance(raw, Mapping):
+                spec_map = dict(raw)
+            else:
+                raise ValueError(
+                    f"{arm} must be a dict of goto kwargs, Pose, xyz sequence, or None, got {raw!r}"
+                )
+            extra = sorted(set(spec_map) - self._BOTH_SPEC_KEYS)
+            if extra:
+                raise ValueError(
+                    f"{arm} has unknown keys {extra}; allowed: {sorted(self._BOTH_SPEC_KEYS)}"
+                )
+            kw, t_xyz, g_open = self._prepare_goto_kwargs(
+                arm,
+                spec_map.get("xyz"),
+                by=spec_map.get("by"),
+                pitch=spec_map.get("pitch"),
+                yaw=spec_map.get("yaw"),
+                roll=spec_map.get("roll"),
+                grip=spec_map.get("grip"),
+                path=spec_map.get("path", "auto"),
+                contact=spec_map.get("contact", False),
+                gentle=spec_map.get("gentle", False),
+                state=cur_state,
+            )
+            kw.pop("arm", None)
+            host_payload[arm] = kw
+            targets[arm] = t_xyz
+            grip_open[arm] = g_open
+            contacts[arm] = bool(spec_map.get("contact", False))
+
+        if dry_run:
+            p = self._readonly("preview_move_pose_both", host_payload)
+            arms_p = p.get("arms") or {}
+            out_dry: dict[str, Move] = {}
+            for arm in requested:
+                ap = dict(arms_p.get(arm) or {})
+                ap.update(
+                    reached=bool(p.get("accepted")),
+                    steps_used=int(p.get("planned_steps", 0)),
+                    dry_run=True,
+                )
+                if not p.get("accepted") and not ap.get("ik_error") and p.get("ik_error"):
+                    ap["ik_error"] = p["ik_error"]
+                out_dry[arm] = self._move(arm, targets[arm], ap)
+            return out_dry
+
+        def _build(p: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Move]]:
+            arms_p = p.get("arms") or {}
+            moves = {
+                arm: self._move(arm, targets[arm], dict(arms_p.get(arm) or {}))
+                for arm in requested
+            }
+            return p, moves
+
+        raw_out, moves = self._stateful("move_pose_both", host_payload, _build)
+        steps_used = int(raw_out.get("steps_used", 0))
+        if steps_used == 0 and not all(moves[a].reached for a in requested):
+            why = (
+                raw_out.get("ik_error")
+                or raw_out.get("note")
+                or raw_out.get("stop_reason")
+                or "; ".join(
+                    f"{a}: {moves[a].ik_error or moves[a].note or moves[a].stop_reason}"
+                    for a in requested
+                    if not moves[a].reached
+                )
+                or "dual target pose rejected"
+            )
+            raise NotExecuted(str(why))
+
+        arms_raw = raw_out.get("arms") or {}
+        if any(
+            (arms_raw.get(a) or {}).get("dropped") and not contacts[a]
+            for a in self.ARMS
+        ):
+            summary = "\n".join(repr(moves[a]) for a in requested)
+            for a in self.ARMS:
+                if a not in moves and (arms_raw.get(a) or {}).get("dropped"):
+                    m_hold = self._move(a, targets[a], dict(arms_raw[a]))
+                    summary = f"{summary}\n{m_hold!r}"
+            raise Dropped(summary)
+
+        for arm in requested:
+            m = moves[arm]
+            if not contacts[arm] and not m.reached:
+                empty_down = (
+                    grip_open[arm]
+                    and math.isfinite(m.start_xyz[2])
+                    and targets[arm][2] < m.start_xyz[2] - 0.01
+                )
+                lag_thresh_mm = 10.0 if empty_down else 15.0
+                if m.blocked or m.stop_reason == "tracking_error" or m.lag_mm > lag_thresh_mm:
+                    raise Blocked("\n".join(repr(moves[a]) for a in requested))
+        return moves
 
     def gripper(self, arm: str = "right", opening: str | float = "close") -> Gripper:
         """Close or open ``arm`` (``'left'``, ``'right'``, or ``'both'``): ``'close'``, ``'open'``, or ``0.0..1.0`` (``1.0`` = ~11 cm open).

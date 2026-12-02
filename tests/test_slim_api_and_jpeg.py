@@ -96,6 +96,7 @@ def test_slim_api_surface_prunes_ceremony_and_cuts_prompt_size(monkeypatch):
         "stereo_elevation",
         "match_cavities",
         "goto",
+        "both",
         "gripper",
         "home",
         "wait",
@@ -307,9 +308,10 @@ def test_empty_hand_transit_speeds_up_only_verified_empty_moves(tmp_path):
     m1_empty = robo.goto("right", (0.07, -0.12, 1.03), pitch=70, yaw=0, dry_run=True)
     assert m1_empty.reached and m1_empty.steps_used <= 45
 
-    # Safety guard A: gentle=True keeps the exact slow carry profile (much slower than empty transit).
+    # Safety guard A: gentle=True keeps low-impact acceleration/jerk (3.0/40.0) with 1.2 rad/s
+    # cruise — strictly slower than empty transit (<= 45 steps), while avoiding 200+ step stalls.
     m1_gentle = robo.goto("right", (0.07, -0.12, 1.03), pitch=70, yaw=0, gentle=True, dry_run=True)
-    assert m1_gentle.reached and m1_gentle.steps_used >= 140
+    assert m1_gentle.reached and 90 <= m1_gentle.steps_used <= 120
 
     # Safety guard B: long empty contact=True cruises via MotionWindow (far=transit, near=approach),
     # while holding + contact=True stays strictly conservative (>= 100 steps).
@@ -387,3 +389,120 @@ def test_goto_close_range_delta_table_touch_stall_and_lift(tmp_path):
         "left", (-0.102, -0.211, 0.783), pitch=90, yaw=-90, grip=0.35, contact=True, dry_run=True
     )
     assert win_dry.reached and win_dry.steps_used <= 105
+
+
+def test_thin_object_drop_fuse_gentle_reorient_and_bimanual_both(tmp_path):
+    env, robo, _ = station(tmp_path)
+    robo._max_env_steps = 300
+    env.grips["left"] = 1.0
+    env.grips["right"] = 1.0
+
+    # 1. Exact insert_key Call #13 profile check: gentle=True (v=1.2, a=3.0, j=40.0) cuts the
+    #    180-deg roll + 90-deg pitch reorientation from 229 steps to <= 115 steps while keeping
+    #    short 10 cm gentle lifts unchanged at >= 50 steps (low peak accel/jerk preserved).
+    robo.goto("left", (-0.112, -0.216, 0.878), pitch=90, yaw=-90)
+    reorient_dry = robo.goto(
+        "left", (-0.10, -0.18, 0.90), pitch=0, yaw=-90, roll=180, gentle=True, dry_run=True
+    )
+    assert reorient_dry.reached and reorient_dry.steps_used <= 115
+    lift_dry = robo.goto("left", (-0.112, -0.216, 0.98), pitch=90, yaw=-90, gentle=True, dry_run=True)
+    assert lift_dry.reached and lift_dry.steps_used >= 50
+
+    # 2. Thin-object Dropped fuse (exact insert_key key bow opening=0.021 -> 0.000):
+    #    Must trigger Dropped within <= 5 steps instead of moving empty air for 170+ steps,
+    #    while mild jaw jitter (0.021 -> 0.015) must NOT false-trigger.
+    env.grips["left"] = 0.021
+    robo.gripper("left", "close")
+    env.grips["left"] = 0.021
+    orig_take = env.take_action
+    counter = {"n": 0}
+
+    def thin_jitter_take(action):
+        orig_take(action)
+        counter["n"] += 1
+        env.grips["left"] = 0.015 if counter["n"] % 2 else 0.020
+
+    env.take_action = thin_jitter_take
+    try:
+        ok_thin = robo.goto("left", (-0.112, -0.216, 0.910), pitch=90, yaw=-90, gentle=True)
+        assert ok_thin.reached and not ok_thin.dropped
+    finally:
+        env.take_action = orig_take
+
+    env.grips["left"] = 0.021
+    counter["n"] = 0
+
+    def thin_drop_take(action):
+        orig_take(action)
+        counter["n"] += 1
+        env.grips["left"] = 0.021 if counter["n"] < 2 else 0.0
+
+    env.take_action = thin_drop_take
+    try:
+        with pytest.raises(Dropped) as exc_info:
+            robo.goto("left", (-0.10, -0.18, 0.90), pitch=0, yaw=-90, roll=180, gentle=True)
+        assert "DROPPED" in str(exc_info.value)
+        assert counter["n"] <= 5, f"expected thin-object drop early stop, took {counter['n']} steps"
+    finally:
+        env.take_action = orig_take
+
+    # 3. Orthogonal bimanual robo.both(...):
+    #    - Exposed in SlimRobotView dir(robo).
+    #    - dry_run=True validates both arms in 0 steps.
+    #    - Live parallel move finishes in ~max(left, right) steps (< sum), both arms reached.
+    #    - Inter-arm collision is rejected in 0 steps with NotExecuted.
+    #    - Thin-object Dropped fuse stops BOTH arms in <= 5 steps during robo.both.
+    kit = ArmToolkit(
+        robo, arm="cells", workspace=tmp_path / "ws_both",
+        images="on-demand", feedback="pure", api_profile="slim",
+    )
+    dir_out = kit.execute_tool("python", {"code": "print('both' in dir(robo))"}, trace_context={"transport": "mcp"})
+    assert not dir_out.is_error and "True" in json.loads(dir_out.content_blocks[0]["text"])["stdout"]
+
+    robo.home("both", open_gripper=True)
+    env.grips["left"] = 1.0
+    env.grips["right"] = 1.0
+    l_spec = {"xyz": (-0.14, -0.18, 0.88), "pitch": 75, "yaw": 0}
+    r_spec = {"xyz": (0.14, -0.18, 0.88), "pitch": 75, "yaw": 0}
+    seq_l = robo.goto("left", **l_spec, dry_run=True).steps_used
+    seq_r = robo.goto("right", **r_spec, dry_run=True).steps_used
+    steps_before = len(env.actions)
+    both_dry = robo.both(left=l_spec, right=r_spec, dry_run=True)
+    assert len(env.actions) == steps_before
+    assert both_dry["left"].reached and both_dry["right"].reached
+    assert both_dry["left"].steps_used <= max(seq_l, seq_r) + 5
+    assert both_dry["left"].steps_used < seq_l + seq_r - 10
+
+    both_live = robo.both(left=l_spec, right=r_spec)
+    assert both_live["left"].reached and both_live["right"].reached
+    assert both_live["left"].steps_used == both_live["right"].steps_used
+    assert both_live["left"].steps_used < seq_l + seq_r - 10
+
+    # Inter-arm collision rejected in 0 steps without moving either arm.
+    steps_pre_col = len(env.actions)
+    with pytest.raises(NotExecuted, match="inter_arm_collision"):
+        robo.both(
+            left={"xyz": (0.0, -0.18, 0.88), "pitch": 75, "yaw": 0},
+            right={"xyz": (0.0, -0.18, 0.88), "pitch": 75, "yaw": 0},
+        )
+    assert len(env.actions) == steps_pre_col
+
+    # Dual grip-only handoff step executes both grippers together.
+    g_both = robo.both(left={"grip": "close"}, right={"grip": "open"})
+    assert g_both["left"].reached and g_both["right"].reached and g_both["left"].steps_used <= 12
+
+    # Thin-object Dropped fuse during robo.both stops BOTH arms immediately.
+    env.grips["left"] = 0.021
+    env.grips["right"] = 1.0
+    counter["n"] = 0
+    env.take_action = thin_drop_take
+    try:
+        with pytest.raises(Dropped) as dual_drop:
+            robo.both(
+                left={"xyz": (-0.10, -0.14, 0.92), "pitch": 45, "yaw": 0, "gentle": True},
+                right={"xyz": (0.10, -0.14, 0.92), "pitch": 45, "yaw": 0},
+            )
+        assert "DROPPED" in str(dual_drop.value)
+        assert counter["n"] <= 5, f"expected dual drop early stop, took {counter['n']} steps"
+    finally:
+        env.take_action = orig_take

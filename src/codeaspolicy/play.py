@@ -250,7 +250,7 @@ def build_prompt(
             variant=knowledge_variant,
             api_profile=eff_profile,
         ).strip(),
-        card.render(compact=True),
+        card.render(compact=True, slim=eff_profile == "slim"),
     ]
     if eff_profile != "slim":
         parts.append(PLAN_PROMPT.strip())

@@ -2183,18 +2183,11 @@ repeated failure with no progress, change approach or call `finish` (mandatory w
 `retry_allowed` is false). Verify the final scene before claiming success.
 """
 RECOVERY_NOTE_SLIM = """\
-# Execution, verification and recovery
+# Execution and recovery
 
-Variables, functions, and imports defined in earlier `python` calls persist across
-the episode. Nothing rolls back when an exception (`NotExecuted`, `Blocked`,
-`Dropped`, `ToolError`) stops a cell: earlier statements already took effect, and
-post-motion camera views are attached automatically on motion exceptions.
-
-Call `robo.look(...)` directly where you want to inspect — it captures the scene at
-that exact line of code. Submit one `python` tool call at a time, verify outcomes
-from fresh views and return values (`Move.reached`, `Gripper.holding`, `steps_left`),
-and change a physical parameter (grasp point, yaw, clearance, `gentle=True`, or
-`contact=True`) whenever an attempt slips or stalls.
+Nothing rolls back when an exception (`NotExecuted`, `Blocked`, `Dropped`,
+`ToolError`) stops a cell: earlier statements already took effect, and post-motion
+camera views are attached automatically on motion exceptions.
 """
 #: The same notes for a robot whose benchmark judges the final scene: a limit
 #: ends the episode, and what the scene shows then is what counts.

@@ -50,11 +50,16 @@ def _annotation(value: Any) -> str:
     return str(value).replace("typing.", "")
 
 
-def _format_parameters(sig: inspect.Signature) -> list[str]:
+def _format_parameters(sig: inspect.Signature, hidden: frozenset[str] = frozenset()) -> list[str]:
     parts: list[str] = []
     seen_kw_only = False
     for name, param in sig.parameters.items():
         if name == "self":
+            continue
+        if name in hidden:
+            # Only optional parameters may be left out of a rendered signature.
+            if param.default is inspect.Parameter.empty:
+                raise ValueError(f"cannot hide required parameter {name!r}")
             continue
         if param.kind is inspect.Parameter.KEYWORD_ONLY and not seen_kw_only:
             parts.append("*")
@@ -69,9 +74,10 @@ def _format_parameters(sig: inspect.Signature) -> list[str]:
     return parts
 
 
-def _render_callable(owner: str, name: str, fn: Any, *, doc_override: str | None = None) -> str:
+def _render_callable(owner: str, name: str, fn: Any, *, doc_override: str | None = None,
+                     hidden_params: frozenset[str] = frozenset()) -> str:
     sig = inspect.signature(fn)
-    params = _format_parameters(sig)
+    params = _format_parameters(sig, hidden_params)
     ret = _annotation(sig.return_annotation)
     suffix = f" -> {ret}" if ret else ""
     head = f"{owner}.{name}({', '.join(params)}){suffix}"
@@ -111,6 +117,14 @@ _SLIM_AUDIT_FIELDS = frozenset({
     "alternatives",
     "wall_hug",
     "clearance",
+    # host bookkeeping already summarised by the result's one-line repr / steps_left
+    "observation_id",
+    "remaining_steps",
+    "status",
+    "ik_error",
+    "dry_run",
+    "commanded",
+    "step",
 })
 
 
@@ -321,6 +335,9 @@ def api_reference(
     if constants:
         sections.append("Constants:\n" + "\n".join(f"    {c}" for c in constants))
     members: list[str] = []
+    slim_hidden_params: dict[str, Any] = (
+        dict(getattr(robot_cls, "SLIM_HIDDEN_PARAMS", {})) if slim_only else {}
+    )
     for name, member in all_members.items():
         if name in all_hidden:
             continue
@@ -328,7 +345,8 @@ def api_reference(
             members.append(_render_property(var, name, member))
         else:
             members.append(
-                _render_callable(var, name, member, doc_override=doc_overrides.get(name))
+                _render_callable(var, name, member, doc_override=doc_overrides.get(name),
+                                 hidden_params=frozenset(slim_hidden_params.get(name, ())))
             )
     sections.append("Methods and attributes of `robo`:\n\n" + "\n\n".join(members))
     result_types = tuple(getattr(robot_cls, "RESULT_TYPES", ()) or RESULT_TYPES)
@@ -494,6 +512,13 @@ def knowledge_text(name: str = "libero", primitives: str = "full", *,
         for key in ("Judging progress", "Safety and recovery"):
             if key in sections:
                 sec = sections[key].rstrip()
+                if key == "Judging progress":
+                    # The arm contract's scoring section already states how completion ends
+                    # the episode; keep only the observation-side guidance here.
+                    sec = "\n".join(
+                        line for line in sec.splitlines()
+                        if not line.startswith("- Intermediate actions return no partial-score flag")
+                    )
                 if primitives == "no-sam":
                     sec = (
                         sec.replace("(`locate` / views)", "(fresh views)")
@@ -605,10 +630,16 @@ class TaskCard:
         )
         return ["- official task description and scoring (verbatim from benchmark):\n" + body]
 
-    def render(self, *, compact: bool = False) -> str:
-        """Render full audit detail, or a concise startup view without changing stored data."""
+    def render(self, *, compact: bool = False, slim: bool = False) -> str:
+        """Render full audit detail, or a concise startup view without changing stored data.
+
+        ``slim=True`` (the Slim API profile) also omits executor capability summaries,
+        observation identities and acceptance boilerplate that name methods the policy
+        cannot call; supplied acceptance requirements are kept.
+        """
         if self.robot != "libero" or self.eef_pos is None or self.gripper_opening is None:
-            return self._render_generic(compact=compact and self.robot.startswith("robodojo"))
+            return self._render_generic(compact=compact and self.robot.startswith("robodojo"),
+                                        slim=slim)
         eef = ", ".join(f"{v:.3f}" for v in self.eef_pos)
         lines = [
             "# Task card",
@@ -648,7 +679,7 @@ class TaskCard:
         lines.extend(render_acceptance(self.acceptance))
         return "\n".join(lines)
 
-    def _render_generic(self, *, compact: bool = False) -> str:
+    def _render_generic(self, *, compact: bool = False, slim: bool = False) -> str:
         """Card of a non-LIBERO robot: identifiers, instruction, facts, images."""
 
         lines = [
@@ -675,7 +706,8 @@ class TaskCard:
                 lines.append(f"- source of {key}: {value}")
         for key, value in self.facts.items():
             if compact and key == "motion capabilities at episode start":
-                lines.extend(self._motion_summary(value))
+                if not slim:
+                    lines.extend(self._motion_summary(value))
                 continue
             if isinstance(value, dict):
                 lines.append(f"- {key}:\n\n```json\n"
@@ -684,9 +716,11 @@ class TaskCard:
                 lines.append(f"- {key}: {value}")
         if "native action budget" not in self.facts:
             lines.append(f"- simulator step budget: {self.max_env_steps}")
-        if compact:
+        if compact and not slim:
             lines.extend(self._startup_summary())
-        elif self.provenance:
+        elif compact and not self.task_language:
+            lines.append("- task instruction unavailable; do not infer it from the task identifier")
+        elif not compact and self.provenance:
             lines.append("\nTask-card provenance:\n\n```json\n"
                          + json.dumps(self.provenance, indent=2, ensure_ascii=False) + "\n```\n")
         if self.images:
@@ -706,7 +740,7 @@ class TaskCard:
                     f"- attached images: {names}. They are step 0 of your run, "
                     f"exactly what {cameras} return before any motion."
                 )
-        lines.extend(render_acceptance(self.acceptance))
+        lines.extend(render_acceptance(self.acceptance, slim=slim))
         return "\n".join(lines)
 
     @staticmethod
@@ -948,7 +982,7 @@ def render_prompt(
         user = "# Task card\n(no cell selected; render with a TaskCard for a real run)"
         images: tuple[str, ...] = ()
     else:
-        user = card.render(compact=True)
+        user = card.render(compact=True, slim=effective_api_profile(api_profile) == "slim")
         images = tuple(card.images.values())
     return PromptBundle(system=system, user=user, images=images)
 

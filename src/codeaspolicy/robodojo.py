@@ -51,7 +51,7 @@ from ._backend import ToolError
 from ._robot import RobotBase
 from .coordination import CoordinationMixin, Pose
 from .intent import IntentMixin
-from .motion import PHASES, MotionProfile, MotionWindow, resolve_motion
+from .motion import MotionProfile, MotionWindow, resolve_motion
 from .object_evidence import ObjectEvidenceMixin
 from .perception import PerceptionResult
 from .robots import RobotAdapter
@@ -3369,12 +3369,6 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
             kwargs["contact"] = True
         if gentle:
             kwargs["gentle"] = True
-        # Speed tiers reuse the planner's named joint-limit phases: free travel at
-        # ``transit``, held-object carry at ``carry``, intended contact at ``approach``
-        # and a gentle press at ``precision`` (the trajectory backend still caps every
-        # native action at 0.15 rad per joint).
-        phase = ("precision" if gentle else "approach") if contact else ("carry" if gentle else "transit")
-        kwargs["motion"] = MotionProfile(**PHASES[phase], phase=phase).payload()
         for name, value in (("pitch", pitch), ("yaw", yaw), ("roll", roll)):
             angle = _angle(value, name)
             if angle is not None:

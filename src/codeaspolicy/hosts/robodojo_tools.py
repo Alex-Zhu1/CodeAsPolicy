@@ -510,6 +510,7 @@ def move_pose(
     contact: bool = False,
     gentle: bool = False,
     empty_transit: bool = False,
+    close_delta: bool = False,
     preview: bool = False,
 ) -> dict[str, Any]:
     """Move one arm's grasp point to ``xyz`` and an orientation: the tool behind ``move_to`` / ``goto``.
@@ -564,36 +565,86 @@ def move_pose(
         and not squeezing
         and initial_open >= 0.40
     )
-    if gentle and motion is None:
+    target, want = _target(arm, q, xyz, pitch, yaw, roll)
+    flipped, _ = _target(arm, q, xyz, want[0], want[1], want[2] + 180.0)
+    dist_m = float(np.linalg.norm(np.asarray(xyz) - np.asarray(start)))
+    rot_deg = float(kin.rotation_error(kin.fk(arm, q)[:3, :3], target[:3, :3]))
+    # Option A: sink compact close-range delta stepping (3-5 mm native waypoints + stall
+    # stop + tabletop pad touch) right into short `goto(..., contact=True)` calls.
+    want_compact_delta = bool(
+        close_delta
+        and contact
+        and motion is None
+        and path != "joint"
+        and dist_m <= 0.065 + 1e-9
+        and rot_deg <= 25.0 + 1e-9
+    )
+    allow_table_touch = bool(
+        want_compact_delta
+        and float(xyz[2]) <= kin.TABLE_Z + 0.025
+        and float(xyz[2]) <= float(start[2]) + 0.002
+    )
+    if gentle and motion is None and not want_compact_delta:
         motion = {"velocity": 0.55, "acceleration": 3.0, "jerk": 40.0}
     elif verified_empty:
         motion = {"velocity": 3.0, "acceleration": 18.0, "jerk": 180.0, "phase": "transit"}
-    target, want = _target(arm, q, xyz, pitch, yaw, roll)
-    flipped, _ = _target(arm, q, xyz, want[0], want[1], want[2] + 180.0)
+    elif (
+        close_delta
+        and contact
+        and not want_compact_delta
+        and motion is None
+        and not gentle
+        and not squeezing
+        and (initial_open >= 0.30 or (grip is not None and grip >= 0.30))
+    ):
+        # Longer empty-hand contact approach: cruise fast in free air, slow to approach
+        # in the final 4 cm before contact.
+        motion = {
+            "window": {
+                "far": {"velocity": 3.0, "acceleration": 18.0, "jerk": 180.0, "phase": "transit"},
+                "near": {"velocity": 1.0, "acceleration": 6.0, "jerk": 90.0, "phase": "approach"},
+                "distance_m": 0.04,
+                "at": "end",
+            }
+        }
     # The fingers are interchangeable only while they hold nothing: with an object in the hand
     # the half-turned pose turns the object (172 of 3373 moves made holding something arrived
     # turned 180 degrees: pours tipped the wrong way, a laptop stood up upside down).
     empty = initial_open >= OPEN_FOR_HALF_TURN and grip != 0.0
     # A position-only target keeps the current orientation, including after release.
     may_flip = empty and any(angle is not None for angle in (pitch, yaw, roll))
-    # For long high-altitude empty transit (both ends >= 7 cm above table, >= 12 cm travel),
-    # prefer a single-segment joint swing when it never dips below the endpoints, avoiding
-    # 15+ Cartesian IK knots that choke the C2 jerk limit on free-space moves.
+    # For long empty transit above tabletop (>= 4 cm above table, >= 12 cm travel),
+    # prefer a single-segment joint swing when it stays within 5 mm of the lower endpoint,
+    # avoiding 15+ Cartesian IK knots that choke the C2 jerk limit on free-space moves.
     high_empty_swing = bool(
         verified_empty
         and path == "auto"
-        and start[2] >= 0.835
-        and xyz[2] >= 0.835
-        and float(np.linalg.norm(np.asarray(xyz) - np.asarray(start))) >= 0.12
+        and start[2] >= 0.805
+        and xyz[2] >= 0.805
+        and dist_m >= 0.12
     )
+    compact_delta_used = False
     options = []
     first_why: str | None = None
     for t in (target, flipped) if may_flip else (target,):
         ways, taken, why, note = None, None, None, None
-        if high_empty_swing:
+        used_delta = False
+        if want_compact_delta:
+            delta_step_m = 0.003 if (allow_table_touch or gentle) else 0.005
+            delta_step_deg = 2.4 if delta_step_m <= 0.003 else 4.0
+            d_ways, d_why = kin.line_path(
+                arm, q, t, step_m=delta_step_m, step_deg=delta_step_deg,
+                allow_table_touch=allow_table_touch,
+            )
+            if d_why is None and d_ways:
+                ways, taken, why, note = _followable(q, d_ways), "line", None, None
+                used_delta = True
+            elif allow_table_touch and d_why is not None:
+                first_why = d_why
+        if ways is None and high_empty_swing:
             j_ways, j_taken, j_why, j_note = _plan(arm, q, t, "joint", start_joints)
             if j_why is None and _joint_swing_stays_high(
-                arm, q, j_ways[-1], min(start[2], xyz[2]) - 0.010
+                arm, q, j_ways[-1], min(start[2], xyz[2]) - 0.005
             ):
                 ways, taken, why, note = j_ways, j_taken, j_why, j_note
         if ways is None:
@@ -601,7 +652,7 @@ def move_pose(
         if why is None:
             travel = float(np.sum(np.abs(np.asarray(ways[-1]) - np.asarray(q))))
             # an exact solution beats a near miss
-            options.append((note is not None, travel, ways, taken, t, note))
+            options.append((note is not None, travel, ways, taken, t, note, used_delta))
         elif first_why is None or first_why.startswith("out of reach"):
             first_why = why
     result: dict[str, Any] = {
@@ -640,7 +691,9 @@ def move_pose(
             stop_reason="ik_path_rejected",
         )
         return result
-    _near, _travel, ways, taken, goal, note = min(options, key=lambda o: (o[0], o[1]))
+    _near, _travel, ways, taken, goal, note, compact_delta_used = min(
+        options, key=lambda o: (o[0], o[1])
+    )
     result["planned_path"] = taken
     if goal is flipped:
         half = (
@@ -649,7 +702,7 @@ def move_pose(
         )
         note = f"{note}; {half}" if note else half
     timed = None
-    native = motion == {"mode": "native"}
+    native = (motion == {"mode": "native"}) or compact_delta_used
     clock = None if native else trajectory_tools.backend(primitives)
     if not native and (clock is not None or motion is not None):
         try:
@@ -740,6 +793,8 @@ def move_pose(
     status = status_getter() if callable(status_getter) else {}
     tracking_failed = False
     dropped = False
+    contact_stalled = False
+    contact_stall_streak = 0
     carrying_solid = bool(
         not contact and squeezing and HOLD_COLLAPSE_FROM_OPENING <= initial_open < 0.85
     )
@@ -764,6 +819,7 @@ def move_pose(
             state, status = _act(primitives, state, command["joints"], {arm: grip}, block)
             steps += 1
             actual_q = {arm: _joints(state, arm)}
+            actual_pose = _pose_of(arm, actual_q[arm])
             if carrying_solid:
                 cur_z = float(kin.tcp(kin.fk(arm, actual_q[arm]))[2])
                 near_descent_bottom = descent and (cur_z - float(xyz[2])) <= 0.02
@@ -774,8 +830,21 @@ def move_pose(
                         break
                 else:
                     drop_streak = 0
+            if compact_delta_used:
+                cmd_pose = planned_endpoint if endpoint else _pose_of(arm, command["joints"][arm])
+                exp_lin = float(np.linalg.norm(cmd_pose[:3, 3] - before[arm][:3, 3]))
+                exp_rot = float(kin.rotation_error(before[arm][:3, :3], cmd_pose[:3, :3]))
+                got_lin = float(np.linalg.norm(actual_pose[:3, 3] - before[arm][:3, 3]))
+                got_rot = float(kin.rotation_error(before[arm][:3, :3], actual_pose[:3, :3]))
+                if (exp_lin >= 0.0015 or exp_rot >= 1.0) and got_lin < 0.0004 and got_rot < 0.3:
+                    contact_stall_streak += 1
+                    if contact_stall_streak >= 2:
+                        contact_stalled = True
+                        break
+                else:
+                    contact_stall_streak = 0
             decision = tracker.assess(
-                before, {arm: _pose_of(arm, actual_q[arm])},
+                before, {arm: actual_pose},
                 {arm: planned_endpoint if endpoint else _pose_of(arm, command["joints"][arm])}, limits,
                 can_correct=(timed is None or endpoint) and not contact,
                 spare_steps=(status.get("step_limit", 10000) - status.get("step", 0)
@@ -795,12 +864,25 @@ def move_pose(
                 f"(opening {initial_open:.3f} -> {_opening(state, arm):.3f})"
             )
             break
+        if contact_stalled:
+            result["note"] = "compact contact move stopped cleanly on resistance"
+            break
         if tracking_failed:
             mode = "timed trajectory" if timed is not None else "native waypoint path"
             result["note"] = f"{mode} interrupted by measured tracking error"
             break
         if _spent(status):
             break
+    if (
+        compact_delta_used
+        and not contact_stalled
+        and not dropped
+        and not _spent(status)
+        and float(np.linalg.norm(kin.tcp(kin.fk(arm, _joints(state, arm))) - planned_endpoint[:3, 3]))
+        > 0.003
+    ):
+        state, status = _act(primitives, state, {arm: ways[-1]}, {arm: grip}, None)
+        steps += 1
     final_q = ways[-1]
     result["tracking"] = tracker.summary()
     if timed is not None:
@@ -828,6 +910,7 @@ def move_pose(
         path=taken,
         recoverable=False,
         stop_reason=(None if reached else "dropped" if dropped else
+                     "contact_stall" if contact_stalled else
                      _episode_stop_reason(status) if _spent(status) else
                      "tracking_error" if tracking_failed else
                      "final_target_not_reached"),

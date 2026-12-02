@@ -3355,6 +3355,7 @@ class RobodojoRobot(ObjectEvidenceMixin, IntentMixin, CoordinationMixin, RobotBa
             kwargs["opening"] = g_open
         if contact:
             kwargs["contact"] = True
+            kwargs["close_delta"] = True
         if gentle:
             kwargs["gentle"] = True
         if not gentle and not contact and g_cmd != 1:

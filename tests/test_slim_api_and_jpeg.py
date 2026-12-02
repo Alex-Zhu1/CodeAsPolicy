@@ -311,21 +311,25 @@ def test_empty_hand_transit_speeds_up_only_verified_empty_moves(tmp_path):
     m1_gentle = robo.goto("right", (0.07, -0.12, 1.03), pitch=70, yaw=0, gentle=True, dry_run=True)
     assert m1_gentle.reached and m1_gentle.steps_used >= 140
 
-    # Safety guard B: contact=True stays conservative (v2 default ~118 steps).
-    m1_contact = robo.goto("right", (0.07, -0.12, 1.03), pitch=70, yaw=0, contact=True, dry_run=True)
-    assert m1_contact.reached and m1_contact.steps_used >= 100
+    # Safety guard B: long empty contact=True cruises via MotionWindow (far=transit, near=approach),
+    # while holding + contact=True stays strictly conservative (>= 100 steps).
+    m1_contact_empty = robo.goto("right", (0.07, -0.12, 1.03), pitch=70, yaw=0, contact=True, dry_run=True)
+    assert m1_contact_empty.reached and m1_contact_empty.steps_used < 100
 
     # Safety guard C: ambiguous/narrow opening (< 0.40) stays conservative (~118 steps).
     env.grips["right"] = 0.30
     m1_narrow = robo.goto("right", (0.07, -0.12, 1.03), pitch=70, yaw=0, dry_run=True)
     assert m1_narrow.reached and m1_narrow.steps_used >= 100
 
-    # Safety guard D: squeezing (holding thick or thin <3.5mm item) stays conservative even if gentle=False.
+    # Safety guard D: squeezing (holding thick or thin <3.5mm item) stays conservative even if gentle=False
+    # and even when contact=True.
     env.grips["right"] = 0.50
     robo.gripper("right", "close")
     env.grips["right"] = 0.50
     m1_holding = robo.goto("right", (0.07, -0.12, 1.03), pitch=70, yaw=0, dry_run=True)
     assert m1_holding.reached and m1_holding.steps_used >= 100
+    m1_holding_contact = robo.goto("right", (0.07, -0.12, 1.03), pitch=70, yaw=0, contact=True, dry_run=True)
+    assert m1_holding_contact.reached and m1_holding_contact.steps_used >= 100
 
     # 2. High-altitude long empty transit (exact v2rep Move 2: 124 -> ~29 steps via non-dipping joint swing);
     #    explicit path='line' still stays on 'line'; low descent stays on 'line'.
@@ -341,3 +345,45 @@ def test_empty_hand_transit_speeds_up_only_verified_empty_moves(tmp_path):
     assert m2_live.reached and m2_live.path == "joint" and m2_live.steps_used <= 35
     low_desc = robo.goto("right", (0.242, -0.055, 0.786), pitch=60, yaw=0, dry_run=True)
     assert low_desc.reached and low_desc.planned_path == "line"
+
+
+def test_goto_close_range_delta_table_touch_stall_and_lift(tmp_path):
+    env, robo, _ = station(tmp_path)
+    robo._max_env_steps = 300
+    env.grips["left"] = 1.0
+
+    # 1. insert_key Call #1: empty hover at z=0.809 now swings cleanly in <= 30 steps (was 70).
+    hover = robo.goto("left", (-0.112, -0.216, 0.809), pitch=90, yaw=0)
+    assert hover.reached and hover.path == "joint" and hover.steps_used <= 30
+
+    # 2. Close-range tabletop contact=True reaches z=0.777 (flush on a 3 mm key, below standard
+    #    0.780 floor) via compact 3 mm delta steps (~11 steps), NOT rejected as table collision.
+    touch_dry = robo.goto("left", (-0.112, -0.216, 0.777), pitch=90, yaw=0, contact=True, dry_run=True)
+    assert touch_dry.reached and touch_dry.steps_used <= 15
+    touch_live = robo.goto("left", (-0.112, -0.216, 0.777), pitch=90, yaw=0, contact=True)
+    assert touch_live.reached and touch_live.steps_used <= 15
+
+    # 3. Lifting straight up via gentle=True right from tabletop rest (tip_z < 0.767) MUST succeed
+    #    without raising "timed trajectory intersects table" (while sinking lower is still rejected).
+    with pytest.raises(NotExecuted):
+        robo.goto("left", (-0.112, -0.216, 0.770), pitch=90, yaw=0, gentle=True)
+    lift = robo.goto("left", by=(0.0, 0.0, 0.06), gentle=True)
+    assert lift.reached
+
+    # 4. Contact stall guard: when an obstacle freezes the arm during a close-range contact=True
+    #    stroke, goto stops cleanly in ~2 steps (stop_reason='contact_stall') without raising Blocked.
+    env.frozen = "left"
+    try:
+        stalled = robo.goto("left", by=(0.0, 0.0, -0.04), contact=True)
+        assert stalled.stop_reason == "contact_stall"
+        assert stalled.steps_used <= 4
+    finally:
+        env.frozen = None
+
+    # 5. Longer empty contact=True move (insert_key Call #5: 10 cm + 90 deg wrist turn) uses
+    #    MotionWindow instead of burning 143 slow steps.
+    robo.goto("left", (-0.112, -0.217, 0.881), pitch=90, yaw=0)
+    win_dry = robo.goto(
+        "left", (-0.102, -0.211, 0.783), pitch=90, yaw=-90, grip=0.35, contact=True, dry_run=True
+    )
+    assert win_dry.reached and win_dry.steps_used <= 105

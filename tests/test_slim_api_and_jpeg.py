@@ -261,6 +261,18 @@ def test_slim_seals_legacy_methods_clears_unresolved_guard_and_auto_falls_back_t
     finally:
         traj_mod.parameterize = orig_param
 
+    # 1b. Speed tiers: free travel runs at the planner's `transit` phase, `gentle=True`
+    #     carries at `carry`; the same 12 cm empty move must take fewer native steps
+    #     than its gentle twin (dry runs: 0 steps spent either way).
+    here = robo.state().right.tcp_pos
+    far = (here[0] - 0.12, here[1] + 0.06, here[2] - 0.05)
+    fast = robo.goto("right", far, dry_run=True)
+    slow = robo.goto("right", far, gentle=True, dry_run=True)
+    assert fast.reached and slow.reached
+    assert 0 < fast.steps_used < slow.steps_used, (fast.steps_used, slow.steps_used)
+    sent = [r for r in robo._ledger.records if r.tool == "preview_move_pose"][-2:]
+    assert [r.kwargs["motion"]["phase"] for r in sent] == ["transit", "carry"]
+
     # 2. SlimRobotView hides legacy/private ceremony from dir(robo) and blocks execute_motion/reconcile.
     kit = ArmToolkit(
         robo,

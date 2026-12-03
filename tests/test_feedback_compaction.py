@@ -73,7 +73,8 @@ def test_six_printed_typed_results_fit_with_rich_feedback(recorded_locates):
 @pytest.mark.parametrize("robot_cls", [RobodojoRobot, RobodojoOfficialColourRobot])
 def test_default_display_and_rich_feedback_preserve_full_audit_and_currency(robot_cls, tmp_path):
     robot = robot_cls(CapturedBackend(), primitives="no-vla")
-    toolkit = ArmToolkit(robot, arm="cells", workspace=tmp_path, images="none")
+    toolkit = ArmToolkit(robot, arm="cells", workspace=tmp_path, images="none",
+                         api_profile="intent")
     output = toolkit.execute_tool("python", {"code": "target = robo.locate('the green bottle')\n"
                                              "print(robo.require_current(target))"})
     target = toolkit._globals["target"]

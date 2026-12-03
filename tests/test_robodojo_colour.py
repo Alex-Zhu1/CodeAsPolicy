@@ -260,10 +260,11 @@ def test_the_colour_robot_reads_the_same_api_without_depth(world, tmp_path):
 
 def test_the_reference_and_the_knowledge_of_the_colour_robot_promise_no_depth():
     adapter = get_adapter("robodojo_xpl_rgb")
-    reference = api_reference(adapter.robot_cls, primitives="no-vla")
-    assert "there is no depth image" in reference and "views" in reference
-    assert "through the depth image" not in reference
-    knowledge = knowledge_text(adapter.knowledge, primitives="no-vla")
+    for profile in ("slim", "intent"):
+        reference = api_reference(adapter.robot_cls, primitives="no-vla", api_profile=profile)
+        assert "there is no depth image" in reference and "views" in reference
+        assert "through the depth image" not in reference
+    knowledge = knowledge_text(adapter.knowledge, primitives="no-vla", api_profile="intent")
     assert "no depth image" in knowledge and "pi0_pick" not in knowledge
     assert "`views >= 2`" in knowledge
     assert adapter.host.endswith("xpolicylab_robodojo_rgb")
@@ -572,6 +573,8 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path):
     monkeypatch.setattr(sam3_local, "LocalSam3", load)
     monkeypatch.setattr(sam3_local, "_SHARED", {})
     monkeypatch.delenv("CODEASPOLICY_PRIMITIVES", raising=False)
+    # The scripted cells below use the Coarse + Delta surface; the adapter's default is slim.
+    monkeypatch.setenv("CODEASPOLICY_API_PROFILE", "intent")
     monkeypatch.setenv("OPENAI_BASE_URL", "http://provider.test/v1")
     monkeypatch.chdir(tmp_path)  # an episode moves into its workspace; pytest moves back
     module = _adapter_model(monkeypatch)
@@ -679,6 +682,8 @@ def test_a_trial_the_client_ends_is_wrapped_up_without_another_request(monkeypat
     monkeypatch.setattr(orun, "httpx_transport", transport)
     monkeypatch.setattr(sam3_local, "LocalSam3", lambda checkpoint=None, cuda_device=None: None)
     monkeypatch.setattr(sam3_local, "_SHARED", {})
+    # The scripted cell uses the Coarse + Delta surface; the adapter's default is slim.
+    monkeypatch.setenv("CODEASPOLICY_API_PROFILE", "intent")
     monkeypatch.setenv("OPENAI_BASE_URL", "http://provider.test/v1")
     monkeypatch.chdir(tmp_path)
     module = _adapter_model(monkeypatch)
@@ -1107,10 +1112,14 @@ def test_with_depth_in_the_observation_the_tools_read_it(key, tmp_path):
 def test_the_xpolicylab_robot_is_the_robodojo_robot_and_asks_for_depth(tmp_path):
     from codeaspolicy.hosts import xpolicylab_robodojo as xhost
     from codeaspolicy.hosts.rpent_robodojo import Cell
+    from codeaspolicy.prompt import knowledge_stem
     from codeaspolicy.robodojo import ADAPTER as base
 
     adapter = get_adapter("robodojo_xpl")
-    assert adapter.knowledge == base.knowledge and adapter.host.endswith("xpolicylab_robodojo")
+    # the base robot's knowledge files, read under its own name for XPolicyLab's ending rule
+    assert adapter.knowledge == "robodojo_xpl"
+    assert knowledge_stem(adapter.knowledge) == knowledge_stem(base.knowledge) == "robodojo"
+    assert adapter.host.endswith("xpolicylab_robodojo")
     assert api_reference(adapter.robot_cls, primitives="no-vla") == api_reference(
         base.robot_cls, primitives="no-vla"
     ).replace(base.robot_cls.__name__, adapter.robot_cls.__name__)

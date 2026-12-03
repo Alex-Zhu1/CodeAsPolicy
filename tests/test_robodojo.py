@@ -942,6 +942,7 @@ def test_ledger_marks_stateful_calls_and_counts_native_actions(rd, rd_backend):
     assert rd._ledger.env_steps() == rd_backend.step_count == 54
     assert set(RobodojoRobot.STATEFUL_TOOLS) == {
         "move_pose",
+        "move_pose_both",
         "grip",
         "home",
         "wait",
@@ -1062,7 +1063,7 @@ def test_adapter_and_prompt_say_that_nothing_reports_success():
     assert "reason: truncated | timeout | cancelled" in bundle.system
     cells = build_prompt(
         "cells", card, budget_s=600, max_programs=None, images="on-demand", feedback="pure",
-        primitives="full",
+        primitives="full", api_profile="intent",
     )
     assert "`RobodojoRobot` bound to the live simulator, a\nfrozen Pi0.5 VLA and a SAM3" in cells
     assert "`robo.show('cam_head')`, `robo.show('cam_left_wrist')`" in cells
@@ -1103,7 +1104,8 @@ def test_live_scoring_contract_is_the_default_wording():
 def test_arm_toolkit_attaches_the_three_views_and_never_terminates(rd_backend, tmp_path):
     pytest.importorskip("PIL")
     robo = RobodojoRobot(rd_backend)
-    kit = ArmToolkit(robo, arm="cells", workspace=tmp_path / "ws", images="on-motion")
+    kit = ArmToolkit(robo, arm="cells", workspace=tmp_path / "ws", images="on-motion",
+                     api_profile="intent")
     moved = kit.execute_tool("python", {"code": "robo.move_to([0.30, -0.20, 0.90])"})
     assert moved.result["moved"] is True and moved.result["env_steps"] == 4
     assert moved.result["images"] == ["cam_head.png", "cam_left_wrist.png", "cam_right_wrist.png"]
@@ -1129,6 +1131,7 @@ def test_arm_toolkit_attaches_the_three_views_and_never_terminates(rd_backend, t
         workspace=tmp_path / "ws2",
         images="on-demand",
         feedback="pure",
+        api_profile="intent",
     )
     looked = demand.execute_tool(
         "python", {"code": "robo.show('cam_left_wrist'); print(robo.task)"}

@@ -1146,13 +1146,13 @@ def test_registration_and_reference(monkeypatch):
         assert DeltaGrasp in cls.RESULT_TYPES
         assert VisualAlign in cls.RESULT_TYPES
         assert FeatureAlignment in cls.RESULT_TYPES
-        text = api_reference(cls)
+        text = api_reference(cls, api_profile="intent")
         assert "robo.nudge(" in text and "robo.visual_align_and_insert(" in text
         assert "robo.align_feature(" in text and "robo.delta_grasp(" in text
         assert "class Nudge(" in text and "class VisualAlign(" in text
         assert "class FeatureAlignment(" in text and "class DeltaGrasp(" in text
         for prims in ("no-vla", "no-sam"):
-            filtered = api_reference(cls, primitives=prims)
+            filtered = api_reference(cls, primitives=prims, api_profile="intent")
             assert "robo.nudge(" in filtered and "robo.align_feature(" in filtered
             assert "robo.delta_grasp(" in filtered
             assert "class FeatureAlignment(" in filtered and "class DeltaGrasp(" in filtered

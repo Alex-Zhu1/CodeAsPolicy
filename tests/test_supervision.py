@@ -59,6 +59,7 @@ def setup(robo, tmp_path, outputs, **options):
         supervisor=supervisor,
         images="none",
         feedback="pure",
+        api_profile="intent",
     )
     return toolkit, supervisor, client
 

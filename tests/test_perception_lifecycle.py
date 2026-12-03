@@ -118,7 +118,8 @@ def test_perception_callback_cannot_dispatch_motion(tmp_path):
 def test_new_cell_checks_stale_result_before_issuing_motion(tmp_path):
     env, host, backend = setup(tmp_path / "native")
     robo = RobodojoRobot(backend)
-    cells = ArmToolkit(robo, arm="cells", workspace=tmp_path / "cells", images=False)
+    cells = ArmToolkit(robo, arm="cells", workspace=tmp_path / "cells", images=False,
+                       api_profile="intent")
     initial = cells.execute_tool("python", {"code": "target = robo.locate('object')"})
     assert not initial.is_error
     env.packet = packet(2)

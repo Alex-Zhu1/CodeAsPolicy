@@ -16,7 +16,7 @@ def test_constraint_preflight_recovery_survives_observation_and_clears_after_rep
 
     env, robo, _ = station(tmp_path)
     kit = ArmToolkit(robo, arm="cells", workspace=tmp_path / "ws",
-                     feedback="pure", images="none")
+                     feedback="pure", images="none", api_profile="intent")
     result = kit.execute_tool("python", {"code": (
         "obs = robo.observe()\n"
         "res = robo.execute_motion('blocked', right=obs.right.shifted(dz=.03), "
@@ -57,7 +57,7 @@ def test_live_constraint_diagnostic_reaches_cell_recovery(tmp_path, monkeypatch)
 
     monkeypatch.setattr(env, "step", drift)
     kit = ArmToolkit(robo, arm="cells", workspace=tmp_path / "ws",
-                     feedback="pure", images="none")
+                     feedback="pure", images="none", api_profile="intent")
     result = kit.execute_tool("python", {"code": (
         "obs = robo.observe()\n"
         "res = robo.execute_motion('drift', right=obs.right.shifted(dz=.06), "

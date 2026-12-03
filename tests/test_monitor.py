@@ -592,7 +592,8 @@ def test_recovery_constraint_violation_feedback_in_cells(tmp_path):
     audit_dir = tmp_path / "audit"
     config = MonitorConfig(url="http://127.0.0.1:18001/predict", mode="pause")
     supervisor = VisualSupervisor(config, audit_dir)
-    toolkit = ArmToolkit(robo, arm="cells", workspace=tmp_path / "ws", supervisor=supervisor)
+    toolkit = ArmToolkit(robo, arm="cells", workspace=tmp_path / "ws", supervisor=supervisor,
+                         api_profile="intent")
 
     # Run cell that triggers a keep_out constraint violation in execute_motion
     code = (

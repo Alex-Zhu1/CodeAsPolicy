@@ -415,16 +415,25 @@ def test_no_sam_primitive_set_refusal_and_host_sam3_bypass(monkeypatch, tmp_path
         object_names=[],
         robot="robodojo_xpl_rgb",
     )
-    kt = knowledge_text("robodojo_xpl_rgb", primitives="no-sam")
+    kt = knowledge_text("robodojo_xpl_rgb", primitives="no-sam", api_profile="intent")
     assert "crop_grid" in kt and "triangulate" in kt and "ray_at_z" in kt
     assert "SAM3" not in kt and "robo.locate" not in kt
-    kt_xpl = knowledge_text("robodojo_xpl", primitives="no-sam")
+    kt_xpl = knowledge_text("robodojo_xpl", primitives="no-sam", api_profile="intent")
     assert "crop_grid" in kt_xpl and "SAM3" not in kt_xpl
-    prompt = build_prompt("cells", card, budget_s=900, max_programs=None, primitives="no-sam")
+    prompt = build_prompt(
+        "cells", card, budget_s=900, max_programs=None, primitives="no-sam", api_profile="intent"
+    )
     assert "robo.triangulate(" in prompt and "robo.crop_grid(" in prompt
     assert "robo.rays_at_z(" in prompt and "robo.match_shapes(" in prompt
     assert "robo.stereo_elevation(" in prompt and "robo.match_cavities(" in prompt
     assert "robo.locate(" not in prompt and "SAM3" not in prompt
+    # The default (slim) profile keeps the same promise through its own geometry surface.
+    for name in ("robodojo_xpl_rgb", "robodojo_xpl"):
+        kt_slim = knowledge_text(name, primitives="no-sam")
+        assert "to_world" in kt_slim and "SAM3" not in kt_slim and "robo.locate" not in kt_slim
+    slim = build_prompt("cells", card, budget_s=900, max_programs=None, primitives="no-sam")
+    assert "robo.to_world(" in slim and "robo.look(" in slim
+    assert "robo.locate(" not in slim and "SAM3" not in slim
     _ = render_prompt(card, budget_s=900, primitives="no-sam")
 
 

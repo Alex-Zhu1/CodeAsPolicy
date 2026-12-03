@@ -12,7 +12,12 @@ def test_api_and_prompt_render_offline(capsys):
     assert "robo.move_to(" in capsys.readouterr().out
     assert main(["api", "--robot", "robodojo_xpl_rgb", "--primitives", "no-sam"]) == 0
     rd_out = capsys.readouterr().out
-    assert "robo.execute_motion(" in rd_out and "robo.delta_grasp(" in rd_out
+    assert "robo.goto(" in rd_out and "robo.both(" in rd_out
+    assert main(
+        ["api", "--robot", "robodojo_xpl_rgb", "--primitives", "no-sam", "--api-profile", "intent"]
+    ) == 0
+    rd_intent = capsys.readouterr().out
+    assert "robo.execute_motion(" in rd_intent and "robo.delta_grasp(" in rd_intent
     assert main(["prompt", "--system-only"]) == 0
     out = capsys.readouterr().out
     assert "# Operating knowledge" in out and "def run(robo)" in out

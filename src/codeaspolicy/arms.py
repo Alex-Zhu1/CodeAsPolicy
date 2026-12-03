@@ -515,13 +515,16 @@ class ArmToolkit:
         task_card_path: Path | None = None,
         execution_state_path: Path | None = None,
         resume: bool = False,
-        api_profile: str = "intent",
+        api_profile: str | None = None,
     ) -> None:
+        from .prompt import effective_api_profile
+
         if arm not in ARMS:
             raise ValueError(f"arm must be one of {ARMS}, got {arm!r}")
-        if api_profile not in API_PROFILES:
-            raise ValueError(f"api_profile must be one of {API_PROFILES}, got {api_profile!r}")
-        self.api_profile = api_profile
+        eff_profile = effective_api_profile(api_profile, robot_cls=type(robo))
+        if eff_profile not in API_PROFILES:
+            raise ValueError(f"api_profile must be one of {API_PROFILES}, got {eff_profile!r}")
+        self.api_profile = eff_profile
         if supervisor is not None and arm != "cells":
             raise ValueError("Visual supervision currently supports only the cells arm")
         if stuck_recovery is not None and arm != "cells":
@@ -2291,13 +2294,16 @@ def arm_contract(
     return text
 
 
-def robot_words(adapter: Any, primitives: str = "full", *, api_profile: str = "intent") -> dict[str, str]:
+def robot_words(adapter: Any, primitives: str = "full", *, api_profile: str | None = None) -> dict[str, str]:
     """Contract wording for a :class:`codeaspolicy.robots.RobotAdapter`.
 
     ``primitives="no-vla"`` names the adapter's ``services_novla`` (the
     services left once the VLA is removed) instead of ``services``;
     ``primitives="no-sam"`` omits SAM3 as well when ``SAM_PRIMITIVES`` are hidden.
     """
+    from .prompt import effective_api_profile
+
+    api_profile = effective_api_profile(api_profile, robot_cls=adapter.robot_cls)
 
     primitives = effective_primitives(adapter.robot_cls, primitives)
     if hasattr(adapter, "services_for"):

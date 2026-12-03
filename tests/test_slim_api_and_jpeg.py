@@ -70,12 +70,23 @@ def test_slim_api_surface_prunes_ceremony_and_cuts_prompt_size(monkeypatch):
     intent_prompt = build_prompt(
         "cells", card, budget_s=5400, max_programs=None, primitives="no-sam", api_profile="intent"
     )
+    # Slim is the default profile for RoboDojo when api_profile and env var are omitted.
+    from codeaspolicy import _play_defaults as play_defaults
+    from codeaspolicy.libero import LiberoRobot
+    from codeaspolicy.prompt import effective_api_profile
+
+    assert play_defaults.API_PROFILE == "slim"
+    assert effective_api_profile(robot_cls=cls) == "slim"
+    assert effective_api_profile(robot_cls=LiberoRobot) == "intent"
     slim_prompt = build_prompt(
+        "cells", card, budget_s=5400, max_programs=None, primitives="no-sam"
+    )
+    assert slim_prompt == build_prompt(
         "cells", card, budget_s=5400, max_programs=None, primitives="no-sam", api_profile="slim"
     )
-    slim_ref = api_reference(cls, primitives="no-sam", api_profile="slim")
-    slim_know = knowledge_text("robodojo_xpl_rgb", primitives="no-sam", api_profile="slim")
-    bundle = render_prompt(card, budget_s=5400, primitives="no-sam", api_profile="slim")
+    slim_ref = api_reference(cls, primitives="no-sam")
+    slim_know = knowledge_text("robodojo_xpl_rgb", primitives="no-sam")
+    bundle = render_prompt(card, budget_s=5400, primitives="no-sam")
 
     assert len(slim_ref) < 9_000, f"slim_ref too big: {len(slim_ref)}"
     assert len(slim_prompt) < len(intent_prompt) - 20_000, (

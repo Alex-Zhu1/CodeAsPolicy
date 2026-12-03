@@ -135,9 +135,11 @@ def test_orthogonal_coarse_delta_api_prunes_ceremony_while_preserving_runtime(
         robot=robot,
     )
     cls = get_adapter(robot).robot_cls
-    cells_text = build_prompt("cells", card, budget_s=900, max_programs=None, primitives=primitives)
-    sys_text = render_prompt(card, primitives=primitives).system
-    ref = api_reference(cls, primitives=primitives)
+    cells_text = build_prompt(
+        "cells", card, budget_s=900, max_programs=None, primitives=primitives, api_profile="intent"
+    )
+    sys_text = render_prompt(card, primitives=primitives, api_profile="intent").system
+    ref = api_reference(cls, primitives=primitives, api_profile="intent")
 
     exposed_core = (
         "execute_motion",
@@ -226,20 +228,22 @@ def test_visual_servo_and_visual_align_are_capability_gated(monkeypatch, robot):
     )
     cls = get_adapter(robot).robot_cls
 
-    # Unset env vars -> hidden in default intent_only=True prompt.
+    # Unset env vars -> hidden in intent_only=True prompt.
     monkeypatch.delenv("CODEASPOLICY_DELTA_MODEL", raising=False)
     monkeypatch.delenv("CODEASPOLICY_DELTA_BASE_URL", raising=False)
     for doc in (
-        api_reference(cls, primitives="no-sam"),
-        render_prompt(card, primitives="no-sam").system,
-        build_prompt("cells", card, budget_s=900, max_programs=None, primitives="no-sam"),
+        api_reference(cls, primitives="no-sam", api_profile="intent"),
+        render_prompt(card, primitives="no-sam", api_profile="intent").system,
+        build_prompt(
+            "cells", card, budget_s=900, max_programs=None, primitives="no-sam", api_profile="intent"
+        ),
     ):
         assert "robo.visual_align_and_insert(" not in doc
         assert "robo.visual_servo(" not in doc
         assert "class VisualAlign(" not in doc
 
     # Explicit delta_vla=True exposes them even without env vars.
-    explicit = api_reference(cls, primitives="no-sam", delta_vla=True)
+    explicit = api_reference(cls, primitives="no-sam", delta_vla=True, api_profile="intent")
     assert "robo.visual_align_and_insert(" in explicit
     assert "robo.visual_servo(" in explicit
     assert "class VisualAlign(" in explicit
@@ -253,9 +257,12 @@ def test_visual_servo_and_visual_align_are_capability_gated(monkeypatch, robot):
         monkeypatch.delenv("CODEASPOLICY_DELTA_BASE_URL", raising=False)
         monkeypatch.setenv(env_var, val)
         for doc in (
-            api_reference(cls, primitives="no-sam"),
-            render_prompt(card, primitives="no-sam").system,
-            build_prompt("cells", card, budget_s=900, max_programs=None, primitives="no-sam"),
+            api_reference(cls, primitives="no-sam", api_profile="intent"),
+            render_prompt(card, primitives="no-sam", api_profile="intent").system,
+            build_prompt(
+                "cells", card, budget_s=900, max_programs=None, primitives="no-sam",
+                api_profile="intent",
+            ),
         ):
             assert "robo.visual_align_and_insert(" in doc
             assert "robo.visual_servo(" in doc
@@ -606,7 +613,9 @@ def test_arm_contract_omits_strategies_dead_weight_by_default_and_clarifies_once
         object_names=[],
         robot="robodojo_xpl_rgb",
     )
-    prompt_text = build_prompt("cells", card, budget_s=900, max_programs=None, primitives="no-sam")
+    prompt_text = build_prompt(
+        "cells", card, budget_s=900, max_programs=None, primitives="no-sam", api_profile="intent"
+    )
     assert "R_delta = R_obj_goal @ R_obj_start.T" in prompt_text
     assert "min_margin_rad" in prompt_text
     assert "no `once()` wrapper" in prompt_text
@@ -629,13 +638,14 @@ def test_no_sam_prompt_exposes_geometry_without_sam3_and_keeps_core_knowledge(mo
         robot=robot,
     )
     cls = get_adapter(robot).robot_cls
-    ref = api_reference(cls, primitives="no-sam")
+    ref = api_reference(cls, primitives="no-sam", api_profile="intent")
     prompt_text = build_prompt(
         "cells",
         card,
         budget_s=900,
         max_programs=None,
         images="on-demand",
+        api_profile="intent",
     )
     assert prompt_text == build_prompt(
         "cells",
@@ -644,8 +654,9 @@ def test_no_sam_prompt_exposes_geometry_without_sam3_and_keeps_core_knowledge(mo
         max_programs=None,
         images="on-demand",
         primitives="no-sam",
+        api_profile="intent",
     )
-    bundle = render_prompt(card, budget_s=900, primitives="no-sam")
+    bundle = render_prompt(card, budget_s=900, primitives="no-sam", api_profile="intent")
 
     for doc in (ref, prompt_text, bundle.system):
         for geom_fn in (
@@ -763,6 +774,7 @@ def test_bimanual_guidance_markers_in_robodojo_intent_and_prompt(variant):
         max_programs=None,
         primitives="no-sam",
         knowledge_variant=variant,
+        api_profile="intent",
     )
     for marker in (
         'robo.show("all")',
@@ -798,18 +810,24 @@ def test_robodojo_knowledge_variant_selector_default_env_and_cli(monkeypatch, tm
         object_names=[],
         robot="robodojo_xpl_rgb",
     )
-    default_know = knowledge_text("robodojo_xpl_rgb", primitives="no-sam")
-    fat_know = knowledge_text("robodojo_xpl_rgb", primitives="no-sam", variant="fat")
-    compact_know = knowledge_text("robodojo_xpl_rgb", primitives="no-sam", variant="compact")
+    default_know = knowledge_text("robodojo_xpl_rgb", primitives="no-sam", api_profile="intent")
+    fat_know = knowledge_text(
+        "robodojo_xpl_rgb", primitives="no-sam", variant="fat", api_profile="intent"
+    )
+    compact_know = knowledge_text(
+        "robodojo_xpl_rgb", primitives="no-sam", variant="compact", api_profile="intent"
+    )
     assert default_know == fat_know
     assert len(fat_know) > len(compact_know) + 3_000
     assert "Fat Strategy Edition" in fat_know
     assert "Fat Strategy Edition" not in compact_know
 
     monkeypatch.setenv("CODEASPOLICY_KNOWLEDGE_VARIANT", "compact")
-    assert knowledge_text("robodojo_xpl_rgb", primitives="no-sam") == compact_know
+    assert knowledge_text("robodojo_xpl_rgb", primitives="no-sam", api_profile="intent") == compact_know
     assert (
-        build_prompt("cells", card, budget_s=900, max_programs=None, primitives="no-sam")
+        build_prompt(
+            "cells", card, budget_s=900, max_programs=None, primitives="no-sam", api_profile="intent"
+        )
         == build_prompt(
             "cells",
             card,
@@ -817,10 +835,14 @@ def test_robodojo_knowledge_variant_selector_default_env_and_cli(monkeypatch, tm
             max_programs=None,
             primitives="no-sam",
             knowledge_variant="compact",
+            api_profile="intent",
         )
     )
     # Explicit argument overrides environment variable.
-    assert knowledge_text("robodojo_xpl_rgb", primitives="no-sam", variant="fat") == fat_know
+    assert (
+        knowledge_text("robodojo_xpl_rgb", primitives="no-sam", variant="fat", api_profile="intent")
+        == fat_know
+    )
 
     with pytest.raises(ValueError, match="knowledge variant"):
         knowledge_text("robodojo_xpl_rgb", primitives="no-sam", variant="invalid")

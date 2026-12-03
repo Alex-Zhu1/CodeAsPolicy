@@ -15,7 +15,7 @@ IMAGES = "on-demand"
 FEEDBACK = "pure"
 PRIMITIVES = "no-sam"
 KNOWLEDGE_VARIANT = "fat"
-API_PROFILE = "intent"
+API_PROFILE = "slim"
 
 
 def turn_budget(value: str) -> int | None:

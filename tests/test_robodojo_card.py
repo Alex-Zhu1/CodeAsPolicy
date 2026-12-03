@@ -78,7 +78,9 @@ def test_hosts_preserve_native_instruction_and_full_startup_capabilities(tmp_pat
     assert '"force_control": false' in text and '"speed_control": true' in text
     assert "simulator step budget" not in text
     assert "hidden_object_poses" not in card.to_json() and "success" not in card.to_json()
-    prompt = build_prompt("cells", card, budget_s=1200, max_programs=None, primitives="no-vla")
+    prompt = build_prompt(
+        "cells", card, budget_s=1200, max_programs=None, primitives="no-vla", api_profile="intent"
+    )
     assert card.render(compact=True) in prompt and "robo.execute_motion(" in prompt
     assert "Task acceptance:" in prompt and "whole original instruction" in prompt
     assert "robo.motion_profile(" not in prompt
@@ -216,8 +218,10 @@ def test_offline_prompt_is_compact_without_advertising_unavailable_plan_helper(t
     card = build_card(cell=Cell("arx_x5", "example", 0), raw={}, instruction="Move",
                       images={}, status={}, primitives=host._primitives, robot="robodojo")
     prompt = render_prompt(card, primitives="no-vla").text()
-    assert card.render(compact=True) in prompt and card.render() not in prompt
+    assert card.render(compact=True, slim=True) in prompt and card.render() not in prompt
     assert "# Execution plan" not in prompt
+    intent_prompt = render_prompt(card, primitives="no-vla", api_profile="intent").text()
+    assert card.render(compact=True) in intent_prompt and card.render() not in intent_prompt
 
 
 def test_dump_card_records_supplied_public_acceptance_and_artifact_provenance(tmp_path):

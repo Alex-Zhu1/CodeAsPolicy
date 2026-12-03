@@ -107,7 +107,8 @@ def monitored(robo, tmp_path, prediction="yes", **config):
         client=SimpleNamespace(predict=predict),
     )
     cells = ArmToolkit(
-        robo, arm="cells", workspace=tmp_path / "cells", supervisor=supervisor, images=False
+        robo, arm="cells", workspace=tmp_path / "cells", supervisor=supervisor, images=False,
+        api_profile="intent",
     )
     return cells, supervisor, packets
 
@@ -149,7 +150,7 @@ def test_xyz_retains_orientation_and_omitted_arm_holds(station):
 
 def test_python_freely_composes_single_arm_grip_and_both(station, tmp_path):
     env, robo, _ = station
-    cells = ArmToolkit(robo, arm="cells", workspace=tmp_path / "cells", images=False)
+    cells = ArmToolkit(robo, arm="cells", workspace=tmp_path / "cells", images=False, api_profile="intent")
     result = cells.execute_tool(
         "python",
         {
@@ -446,7 +447,7 @@ def test_recoverable_tracking_miss_cannot_hide_relative_violation(station):
 def test_native_error_after_physical_step_is_charged_and_hands_back(station, tmp_path):
     env, robo, _ = station
     env.raise_after_step = True
-    cells = ArmToolkit(robo, arm="cells", workspace=tmp_path / "cells", images=False)
+    cells = ArmToolkit(robo, arm="cells", workspace=tmp_path / "cells", images=False, api_profile="intent")
     result = cells.execute_tool(
         "python",
         {
@@ -556,7 +557,7 @@ def test_keep_retains_last_close_even_if_measured_open(station):
 
 def test_program_can_branch_on_rejected_motion(station, tmp_path):
     env, robo, _ = station
-    program = ArmToolkit(robo, arm="program", workspace=tmp_path / "program", images=False)
+    program = ArmToolkit(robo, arm="program", workspace=tmp_path / "program", images=False, api_profile="intent")
     result = program.execute_tool(
         "run_program",
         {
@@ -622,7 +623,7 @@ for attempt in range(3):
 def test_program_critical_fault_is_paused_with_physical_feedback(station, tmp_path):
     env, robo, _ = station
     env.raise_after_step = True
-    programs = ArmToolkit(robo, arm="program", workspace=tmp_path / "programs", images=False)
+    programs = ArmToolkit(robo, arm="program", workspace=tmp_path / "programs", images=False, api_profile="intent")
     result = programs.execute_tool(
         "run_program",
         {

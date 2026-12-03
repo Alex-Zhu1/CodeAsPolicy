@@ -220,7 +220,7 @@ def build_prompt(
 
     adapter = adapter or get_adapter(getattr(card, "robot", "libero"))
     primitives = effective_primitives(adapter.robot_cls, primitives)
-    eff_profile = effective_api_profile(api_profile)
+    eff_profile = effective_api_profile(api_profile, robot_cls=adapter.robot_cls)
     contract = arm_contract(
         arm,
         budget_s=budget_s,
@@ -707,7 +707,7 @@ def play_episode(
             "cuda_device": cell.cuda_device,
             "primitive_set": primitives,
             "knowledge_variant": knowledge_variant,
-            "api_profile": effective_api_profile(api_profile),
+            "api_profile": effective_api_profile(api_profile, robot_cls=adapter.robot_cls),
         },
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "notes": [],
@@ -761,7 +761,7 @@ def play_episode(
             ),
             "artifact": card.provenance.get("acceptance_artifact"),
         }
-        eff_profile = effective_api_profile(api_profile)
+        eff_profile = effective_api_profile(api_profile, robot_cls=adapter.robot_cls)
         robo = adapter.robot_cls(backend, ledger=ledger, primitives=primitives)
         robo._max_env_steps = card.max_env_steps
         # Generated policies declare intent; directly instantiated robots retain
@@ -1274,8 +1274,8 @@ def main(argv: list[str] | None = None) -> int:
         choices=API_PROFILES,
         default=setting("API_PROFILE", play_defaults.API_PROFILE),
         help=(
-            "policy API surface: slim (~13 orthogonal methods, no ledger ceremony), "
-            "intent (default Coarse + Delta), or full"
+            "policy API surface: slim (default, ~14 orthogonal methods, no ledger ceremony), "
+            "intent (Coarse + Delta), or full"
         ),
     )
     parser.add_argument(

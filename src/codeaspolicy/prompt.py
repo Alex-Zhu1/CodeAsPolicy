@@ -206,23 +206,39 @@ API_PROFILES: tuple[str, ...] = ("slim", "intent", "full")
 
 
 def effective_api_profile(
-    api_profile: str | None = None, *, intent_only: bool | None = None
+    api_profile: str | None = None,
+    *,
+    intent_only: bool | None = None,
+    robot_cls: type | None = None,
 ) -> str:
-    """Resolve ``api_profile`` (``'slim'``, ``'intent'``, or ``'full'``) with env fallback."""
+    """Resolve ``api_profile`` (``'slim'``, ``'intent'``, or ``'full'``) with env fallback.
+
+    Defaults to ``'slim'`` for robots that define ``SLIM_VISIBLE_METHODS`` (RoboDojo);
+    robots without a slim surface (e.g. LIBERO) fall back to ``'intent'``.
+    """
     if api_profile is not None:
         if api_profile not in API_PROFILES:
             raise ValueError(f"api_profile must be one of {API_PROFILES}, got {api_profile!r}")
-        return api_profile
-    if intent_only is False:
-        return "full"
-    if intent_only is True:
+        profile = api_profile
+    elif intent_only is False:
+        profile = "full"
+    elif intent_only is True:
+        profile = "intent"
+    else:
+        env_val = (os.environ.get("CODEASPOLICY_API_PROFILE") or "").strip()
+        if env_val:
+            if env_val not in API_PROFILES:
+                raise ValueError(f"api_profile must be one of {API_PROFILES}, got {env_val!r}")
+            profile = env_val
+        else:
+            profile = "slim"
+    if (
+        profile == "slim"
+        and robot_cls is not None
+        and not getattr(robot_cls, "SLIM_VISIBLE_METHODS", None)
+    ):
         return "intent"
-    env_val = (os.environ.get("CODEASPOLICY_API_PROFILE") or "").strip()
-    if env_val:
-        if env_val not in API_PROFILES:
-            raise ValueError(f"api_profile must be one of {API_PROFILES}, got {env_val!r}")
-        return env_val
-    return "intent"
+    return profile
 
 
 def api_reference(
@@ -247,7 +263,7 @@ def api_reference(
     primitives = effective_primitives(robot_cls, primitives)
     vla_members, vla_types = vla_hidden(robot_cls, primitives)
     sections: list[str] = []
-    profile = effective_api_profile(api_profile, intent_only=intent_only)
+    profile = effective_api_profile(api_profile, intent_only=intent_only, robot_cls=robot_cls)
     slim_methods = getattr(robot_cls, "SLIM_VISIBLE_METHODS", None)
     slim_only = profile == "slim" and bool(slim_methods)
     intent_mode = profile == "intent" and getattr(robot_cls, "INTENT_API", False)
@@ -955,7 +971,8 @@ def render_prompt(
         user = "# Task card\n(no cell selected; render with a TaskCard for a real run)"
         images: tuple[str, ...] = ()
     else:
-        user = card.render(compact=True, slim=(effective_api_profile(api_profile) == "slim"))
+        eff = effective_api_profile(api_profile, robot_cls=(robot_cls or adapter.robot_cls))
+        user = card.render(compact=True, slim=(eff == "slim"))
         images = tuple(card.images.values())
     return PromptBundle(system=system, user=user, images=images)
 

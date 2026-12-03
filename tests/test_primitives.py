@@ -63,9 +63,17 @@ def test_native_hosts_filter_unsupported_vla_even_when_full_is_requested(name, b
     card.robot = name
     default_text = build_prompt("cells", card, budget_s=1200, max_programs=None)
     assert not VLA_TOKENS.search(default_text)
-    assert "robo.execute_motion(" in default_text and "robo.triangulate(" in default_text
+    assert "robo.goto(" in default_text and "robo.to_world(" in default_text
     assert "robo.locate(" not in default_text
-    full_text = build_prompt("cells", card, budget_s=1200, max_programs=None, primitives="full")
+    intent_text = build_prompt(
+        "cells", card, budget_s=1200, max_programs=None, api_profile="intent"
+    )
+    assert not VLA_TOKENS.search(intent_text)
+    assert "robo.execute_motion(" in intent_text and "robo.triangulate(" in intent_text
+    assert "robo.locate(" not in intent_text
+    full_text = build_prompt(
+        "cells", card, budget_s=1200, max_programs=None, primitives="full", api_profile="intent"
+    )
     assert not VLA_TOKENS.search(full_text)
     assert "robo.execute_motion(" in full_text and "robo.locate(" in full_text
     assert not VLA_TOKENS.search(render_prompt(card, budget_s=1200).system)
